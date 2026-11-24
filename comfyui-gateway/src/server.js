@@ -189,7 +189,12 @@ function gpuVramTotalGb(stats) {
   const totals = (stats?.gpu || [])
     .map((gpu) => Number(gpu.memoryTotalMb))
     .filter((value) => Number.isFinite(value) && value > 0);
-  return totals.length ? Math.max(...totals) / 1024 : 0;
+  const gb = totals.length ? Math.max(...totals) / 1024 : 0;
+  // mac 的「显存」读数是统一内存总量，不是一块独立显卡的容量。
+  // 用它套「16GB 卡必 OOM」那种分档会把一台 24GB 的机器当成 24GB 独显来收敛，
+  // 所以在统一内存口径下不按显存档位收敛，交给执行端自己报 OOM。
+  if (stats?.unifiedMemory) return 0;
+  return gb;
 }
 
 function corsMiddleware(config) {
