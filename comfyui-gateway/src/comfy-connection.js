@@ -81,25 +81,28 @@ export function createConnectionStore({ dataDir, defaults = {}, logger } = {}) {
 // 不能用「地址是不是回环」去猜——本机上一个用户自己开的实例同样监听 127.0.0.1。
 export async function probeOwnership({ controlUrl = "", fetchImpl = fetch, timeoutMs = 1200 } = {}) {
     if (!controlUrl) {
-        return { launcherReachable: false, ownedProcess: false, adoptedUrl: "", pid: null, source: "no-launcher" };
+        return { launcherReachable: false, ownedProcess: false, ownedUrl: "", adoptedUrl: "", pid: null, source: "no-launcher" };
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
         const response = await fetchImpl(`${controlUrl}/comfy-ownership`, { signal: controller.signal });
         if (!response.ok) {
-            return { launcherReachable: false, ownedProcess: false, adoptedUrl: "", pid: null, source: "launcher-error" };
+            return { launcherReachable: false, ownedProcess: false, ownedUrl: "", adoptedUrl: "", pid: null, source: "launcher-error" };
         }
         const data = await response.json().catch(() => ({}));
+        const ownedUrl = cleanUrl(data?.url || data?.ownedUrl || "");
         return {
             launcherReachable: true,
             ownedProcess: data?.ownedProcess === true,
-            adoptedUrl: String(data?.url || data?.adoptedUrl || ""),
+            // 启动器持有的是哪一个执行端：所有权要能对上地址，不能只答「我持有某个子进程」。
+            ownedUrl,
+            adoptedUrl: cleanUrl(data?.adoptedUrl || ""),
             pid: Number(data?.pid) || null,
             source: "launcher",
         };
     } catch {
-        return { launcherReachable: false, ownedProcess: false, adoptedUrl: "", pid: null, source: "launcher-unreachable" };
+        return { launcherReachable: false, ownedProcess: false, ownedUrl: "", adoptedUrl: "", pid: null, source: "launcher-unreachable" };
     } finally {
         clearTimeout(timer);
     }
@@ -120,8 +123,13 @@ export function resolveCapabilities({ connection = {}, ownership = {}, localRoot
     const requestedMode = CONNECTION_MODES.includes(String(connection.mode || "").trim())
         ? String(connection.mode).trim()
         : "";
-    const ownedProcess = ownership.ownedProcess === true;
     const launcherReachable = ownership.launcherReachable === true;
+    const targetUrl = cleanUrl(connection.url);
+    const ownedUrl = cleanUrl(ownership.ownedUrl || ownership.url || "");
+    // 「我们持有某个子进程」不等于「我们持有你正在连的这个」：
+    // 只有启动器持有的地址与配置的目标一致时，才有 spawn 的所有权。
+    const ownsTarget = ownership.ownedProcess === true && (!targetUrl || !ownedUrl || targetUrl === ownedUrl);
+    const ownedProcess = ownership.ownedProcess === true && ownsTarget;
     const root = String(localRoot || "").trim();
 
     const notes = [];
@@ -130,11 +138,13 @@ export function resolveCapabilities({ connection = {}, ownership = {}, localRoot
     let mode = requestedMode || (ownedProcess ? "spawn" : root ? "adopt" : "remote");
     if (mode === "spawn" && !ownedProcess) {
         mode = "adopt";
-        notes.push(
-            launcherReachable
-                ? "配置为「由工作台托管」，但启动器并未持有该执行端的子进程（实例已在运行或由用户自行启动），按接管处理"
-                : "配置为「由工作台托管」，但启动器不可达、无法确认进程所有权，按接管处理",
-        );
+        if (!launcherReachable) {
+            notes.push("配置为「由工作台托管」，但启动器不可达、无法确认进程所有权，按接管处理");
+        } else if (ownership.ownedProcess === true && ownedUrl && targetUrl && ownedUrl !== targetUrl) {
+            notes.push(`配置为「由工作台托管」，但启动器持有的是 ${ownedUrl}，不是当前的 ${targetUrl}，按接管处理`);
+        } else {
+            notes.push("配置为「由工作台托管」，但启动器并未持有该执行端的子进程（实例已在运行或由用户自行启动），按接管处理");
+        }
     }
 
     const connectionLayer = {
@@ -190,8 +200,10 @@ export function resolveCapabilities({ connection = {}, ownership = {}, localRoot
         notes,
         ownership: {
             ownedProcess,
+            ownsTarget,
+            ownedUrl,
             launcherReachable,
-            pid: ownership.pid ?? null,
+            pid: ownedProcess ? ownership.pid ?? null : null,
             source: ownership.source || "unknown",
         },
         localRoot: root,

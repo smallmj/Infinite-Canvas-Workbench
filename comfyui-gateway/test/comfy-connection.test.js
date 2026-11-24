@@ -272,6 +272,28 @@ test("switching to remote revokes resource access immediately", async () => {
   });
 });
 
+test("ownership is scoped to the configured address, not just 'we hold some child'", async () => {
+  // 启动器手里确有子进程（8188），但配置指向另一台执行端（9999）。
+  // 「我们持有某个子进程」不等于「我们持有你正在连的这个」。
+  const owned = resolveCapabilities({
+    connection: { mode: "spawn", url: "http://127.0.0.1:9999" },
+    ownership: { ownedProcess: true, launcherReachable: true, pid: 4242, source: "launcher", ownedUrl: "http://127.0.0.1:8188", url: "http://127.0.0.1:8188" },
+    localRoot: "/tmp/comfy",
+  });
+  assert.equal(owned.ownership.ownedProcess, false);
+  assert.equal(owned.ownership.ownsTarget, false);
+  assert.equal(owned.mode, "adopt");
+
+  // 同一个地址时才算我们拥有它。
+  const same = resolveCapabilities({
+    connection: { mode: "spawn", url: "http://127.0.0.1:8188" },
+    ownership: { ownedProcess: true, launcherReachable: true, pid: 4242, source: "launcher", ownedUrl: "http://127.0.0.1:8188", url: "http://127.0.0.1:8188" },
+    localRoot: "/tmp/comfy",
+  });
+  assert.equal(same.ownership.ownsTarget, true);
+  assert.equal(same.mode, "spawn");
+});
+
 test("a loopback address is never evidence of ownership", () => {
   // 判据只看所有权来源；url 里明明是 127.0.0.1 也不能把 mode 抬成 spawn。
   const capabilities = resolveCapabilities({
