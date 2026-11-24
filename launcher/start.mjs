@@ -27,6 +27,21 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 import { installBundledNodes } from "./bootstrap-nodes.mjs";
+import {
+  electronCandidates,
+  extractArchive,
+  fallbackElectronExe as platformElectronFallback,
+  listenerPids as platformListenerPids,
+  mainPyCandidates,
+  machineInfo,
+  memoryUsage,
+  openBrowser as platformOpenBrowser,
+  pythonCandidates as platformPythonCandidates,
+  scriptCandidates as platformScriptCandidates,
+  spawnOptions,
+  terminateTree,
+  totalMemoryBytes,
+} from "./platform/index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -394,30 +409,11 @@ function pythonWorks(file) {
 
 function comfyInstallInfo(dir) {
   if (!dir || !isDir(dir)) return null;
-  const mainCandidates = [
-    path.join(dir, "ComfyUI", "main.py"),
-    path.join(dir, "main.py"),
-    path.join(dir, "resources", "ComfyUI", "main.py"),
-  ];
-  const mainPy = mainCandidates.find((candidate) => isFile(candidate)) || "";
-  const pythonCandidates = [
-    path.join(dir, "python_embeded", "python.exe"),
-    path.join(dir, "python_embedded", "python.exe"),
-    path.join(dir, "python", "python.exe"),
-    path.join(dir, "env", "python.exe"),
-    path.join(dir, "env", "python", "python.exe"),
-    path.join(dir, "env", "Scripts", "python.exe"),
-    path.join(dir, "venv", "Scripts", "python.exe"),
-    path.join(dir, ".venv", "Scripts", "python.exe"),
-    path.join(dir, "Scripts", "python.exe"),
-    path.join(dir, "..", "python", "python.exe"),
-    path.join(dir, "..", "env", "python.exe"),
-    path.join(dir, "..", "env", "python", "python.exe"),
-    path.join(dir, "..", "env", "Scripts", "python.exe"),
-    path.join(dir, "..", "python_embeded", "python.exe"),
-    mainPy ? path.join(path.dirname(mainPy), "..", "python_embeded", "python.exe") : "",
-  ].filter(Boolean);
-  const pythonExe = pythonCandidates.find((candidate) => isFile(candidate) && pythonWorks(candidate)) || pythonCandidates.find((candidate) => isFile(candidate)) || "";
+  // 布局知识全部在平台层：Windows 找 python.exe / .bat / .exe，
+  // mac 找 venv 的 bin/python3 并只认 main.py（不碰 Desktop 的 GUI）。
+  const mainPy = mainPyCandidates(dir).find((candidate) => isFile(candidate)) || "";
+  const pythonFiles = platformPythonCandidates(dir, mainPy);
+  const pythonExe = pythonFiles.find((candidate) => isFile(candidate) && pythonWorks(candidate)) || pythonFiles.find((candidate) => isFile(candidate)) || "";
   const scripts = [];
   // 只把内容里真的调用 main.py 的脚本算作 ComfyUI 启动脚本；
   // 否则我们自己的 start-local.bat、卸载脚本之类都会被误判成 ComfyUI 安装。
@@ -429,28 +425,11 @@ function comfyInstallInfo(dir) {
       /* 读不到就跳过 */
     }
   };
-  let electronExe = [path.join(dir, "ComfyUI.exe"), path.join(dir, "ComfyUI Desktop.exe")].find((candidate) => isFile(candidate)) || "";
+  let electronExe = electronCandidates(dir).find((candidate) => isFile(candidate)) || "";
   try {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
-    const rank = (name) => (/^run_nvidia_gpu\.bat$/i.test(name) ? 0 : /^run.*\.(bat|cmd)$/i.test(name) ? 1 : /(启动|一键|开始|start|launch)/i.test(name) ? 2 : 3);
-    const parent = path.dirname(dir);
-    const scanDirs = [dir, parent && parent !== path.parse(dir).root ? parent : ""].filter(Boolean);
-    for (const base of scanDirs) {
-      let list = [];
-      try {
-        list = fs.readdirSync(base, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      const bats = list
-        .filter((entry) => entry.isFile() && /\.(bat|cmd)$/i.test(entry.name))
-        .sort((a, b) => rank(a.name) - rank(b.name));
-      for (const entry of bats) pushScript(path.join(base, entry.name));
-    }
-    if (!electronExe) {
-      const exe = entries.find((entry) => entry.isFile() && /\.exe$/i.test(entry.name) && /comfy/i.test(entry.name));
-      if (exe) electronExe = path.join(dir, exe.name);
-    }
+    for (const file of platformScriptCandidates(dir, mainPy)) pushScript(file);
+    if (!electronExe) electronExe = platformElectronFallback(dir, entries);
   } catch {
     /* 目录不可读时按已有信息处理 */
   }
@@ -482,6 +461,12 @@ function resolveLaunchPlan(install) {
   return null;
 }
 
+// Windows 会扫「同盘顶层目录」找 ComfyUI；mac 上那是整个 /，
+// 既慢又会碰到系统目录与 TCC 保护目录，所以只在 Windows 上开。
+export function driveScanEnabled() {
+  return process.platform === "win32";
+}
+
 function findComfyInstall(cfg) {
   const home = os.homedir();
   const sameFolder = [
@@ -495,10 +480,25 @@ function findComfyInstall(cfg) {
     path.resolve(ROOT, "..", "ComfyUI_windows_portable", "ComfyUI"),
   ];
   const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+  // mac 上的常见位置：官方 Desktop 把实例放在 ~/ComfyUI-Installs/<实例名>，
+  // 本体在 <实例>/ComfyUI/，解释器在 <实例>/ComfyUI/.venv。
+  // 这里**不写死实例名**，靠「目录里有什么」判断，所以整个 ~/ComfyUI-Installs 下逐个试。
+  const macInstallsRoot = path.join(home, "ComfyUI-Installs");
+  const macInstanceDirs = [];
+  try {
+    for (const entry of fs.readdirSync(macInstallsRoot, { withFileTypes: true })) {
+      if (entry.isDirectory()) macInstanceDirs.push(path.join(macInstallsRoot, entry.name));
+    }
+  } catch {
+    /* 没有这个目录就是没有 */
+  }
   const common = [
     cfg.comfyDir,
     path.join(home, "ComfyUI"),
     path.join(home, "Documents", "ComfyUI"),
+    path.join(home, "Applications", "ComfyUI"),
+    path.join(home, "Library", "Application Support", "ComfyUI"),
+    ...macInstanceDirs,
     path.join(localAppData, "Programs", "@comfyorgcomfyui-electron"),
     path.join(localAppData, "Programs", "@comfyorgcomfyui-electron", "resources", "ComfyUI"),
     path.join(localAppData, "Programs", "ComfyUI"),
@@ -526,26 +526,28 @@ function findComfyInstall(cfg) {
     if (info) return info;
   }
 
-  const driveRoot = path.parse(ROOT).root;
-  const skip = new Set(["windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information", "recovery", "perflogs"]);
-  const started = Date.now();
-  let entries = [];
-  try {
-    entries = fs.readdirSync(driveRoot, { withFileTypes: true });
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || skip.has(entry.name.toLowerCase())) continue;
-    if (Date.now() - started > 2000) break;
-    const dir = path.join(driveRoot, entry.name);
-    const info = inspect(dir, "同盘");
-    if (info) return info;
-    if (/comfy/i.test(entry.name)) {
-      const child = inspect(path.join(dir, "ComfyUI"), "同盘子目录");
-      if (child) return child;
-      const resourceChild = inspect(path.join(dir, "resources", "ComfyUI"), "同盘 resources/ComfyUI");
-      if (resourceChild) return resourceChild;
+  if (driveScanEnabled()) {
+    const driveRoot = path.parse(ROOT).root;
+    const skip = new Set(["windows", "program files", "program files (x86)", "programdata", "$recycle.bin", "system volume information", "recovery", "perflogs"]);
+    const started = Date.now();
+    let entries = [];
+    try {
+      entries = fs.readdirSync(driveRoot, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || skip.has(entry.name.toLowerCase())) continue;
+      if (Date.now() - started > 2000) break;
+      const dir = path.join(driveRoot, entry.name);
+      const info = inspect(dir, "同盘");
+      if (info) return info;
+      if (/comfy/i.test(entry.name)) {
+        const child = inspect(path.join(dir, "ComfyUI"), "同盘子目录");
+        if (child) return child;
+        const resourceChild = inspect(path.join(dir, "resources", "ComfyUI"), "同盘 resources/ComfyUI");
+        if (resourceChild) return resourceChild;
+      }
     }
   }
 
@@ -556,9 +558,21 @@ function findComfyInstall(cfg) {
   return null;
 }
 
-async function pickFreePort(ports) {
+/**
+ * 找一个能用的执行端端口。
+ * 以前只看「有没有 ComfyUI 响应」，可端口被别的程序占着时同样没响应，
+ * 于是启动器会去用这个端口，ComfyUI 起不来，而占用者一直被蒙在鼓里。
+ * 现在先问平台层「谁在监听」：被占就跳过并说明，绝不尝试结束占用者。
+ */
+export async function pickFreePort(ports, { listeners = listenerPids, logger = log } = {}) {
   for (const port of ports) {
-    if (!(await probeComfy(`http://127.0.0.1:${port}`, 300))) return port;
+    if (await probeComfy(`http://127.0.0.1:${port}`, 300)) continue;
+    const occupied = listeners(port);
+    if (occupied.length) {
+      logger(`端口 ${port} 被其他程序占用（PID ${occupied.join(", ")}），跳过；不会结束它`, "WARN");
+      continue;
+    }
+    return port;
   }
   return COMFY_PORT_FIRST;
 }
@@ -586,17 +600,25 @@ async function listenCanvasServer(cfg, preferredPort) {
 }
 
 function spawnComfy(plan, port = COMFY_PORT_FIRST) {
-  const options = { cwd: plan.cwd, detached: true, stdio: "ignore", windowsHide: plan.kind !== "script" };
+  // detached 是必须的：执行端要成为自己的进程组组长，结束时才能按组把孙进程一起带走。
+  const options = spawnOptions({ cwd: plan.cwd, detached: true, stdio: "ignore", windowsHide: plan.kind !== "script" });
   let child;
   if (plan.kind === "python") {
+    // 只绑回环，绝不开 0.0.0.0。
     child = spawn(plan.file, [plan.mainPy, "--port", String(port), "--listen", "127.0.0.1"], options);
   } else if (plan.kind === "desktop") {
     child = spawn(plan.file, [], { ...options, windowsHide: false });
+  } else if (plan.kind === "script" && process.platform !== "win32") {
+    // 非 Windows 上不存在 .bat/.cmd；真走到这里说明探测逻辑出错了，
+    // 与其去猜 shell，不如直接失败并留下可读的日志。
+    throw new Error(`当前平台不支持脚本式启动：${plan.file}`);
   } else {
     const comspec = process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe";
     child = spawn(comspec, ["/d", "/s", "/c", plan.file], { ...options, windowsHide: false });
   }
   child.on("error", (err) => log(`启动 ComfyUI 失败：${err.message}`, "ERROR"));
+  // 记下「这个子进程是自己进程组的组长」，结束时要按组杀而不是按单进程杀。
+  child.__detached = true;
   child.unref();
   return child;
 }
@@ -618,16 +640,8 @@ function gatewayDepsReady(gatewayDir) {
 }
 
 function extractGatewayDeps(archive, destination) {
-  const tar = process.env.SystemRoot ? path.join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
-  let result = spawnSync(tar, ["-xf", archive, "-C", destination], { timeout: 120000, windowsHide: true });
-  if (result.status === 0) return;
-  const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
-  result = spawnSync(powershell, ["-NoProfile", "-Command", `Expand-Archive -LiteralPath ${quote(archive)} -DestinationPath ${quote(destination)} -Force`], {
-    timeout: 120000,
-    windowsHide: true,
-  });
-  if (result.status !== 0) throw new Error("解压网关依赖失败");
+  // Windows: tar.exe → PowerShell Expand-Archive 兜底；mac: 系统 tar。
+  if (!extractArchive(archive, destination, { timeoutMs: 120000 })) throw new Error("解压网关依赖失败");
 }
 
 function assistantRuntimeReady(assistantDir) {
@@ -729,17 +743,7 @@ async function downloadAssistantRuntime(destination, { url, sha256, size, logger
 }
 
 function extractRuntimeArchive(archive, destination, { logger = log } = {}) {
-  const tar = process.env.SystemRoot ? path.join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
-  let result = spawnSync(tar, ["-xf", archive, "-C", destination], { timeout: 600000, windowsHide: true });
-  if (result.status !== 0) {
-    const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
-    result = spawnSync(powershell, ["-NoProfile", "-Command", `Expand-Archive -LiteralPath ${quote(archive)} -DestinationPath ${quote(destination)} -Force`], {
-      timeout: 600000,
-      windowsHide: true,
-    });
-  }
-  if (result.status !== 0) throw new Error("解压 Agent 运行时失败");
+  if (!extractArchive(archive, destination, { timeoutMs: 600000 })) throw new Error("解压 Agent 运行时失败");
   logger(`已解压 Agent 运行时到临时目录（${path.basename(destination)}）`);
 }
 
@@ -1317,19 +1321,8 @@ function openBrowser(url) {
     log(`--no-open：跳过打开浏览器（${url}）`);
     return;
   }
-  const comspec = process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe";
-  try {
-    const child = spawn(comspec, ["/c", "start", "", url], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    child.on("error", (err) => log(`打开浏览器失败：${err.message}`, "WARN"));
-    child.unref();
-    log(`已请求系统浏览器打开：${url}`);
-  } catch (err) {
-    log(`打开浏览器失败：${err.message}`, "WARN");
-  }
+  // Windows 走 cmd start，mac 走 open —— 差异在平台层，这里只发一条日志。
+  if (platformOpenBrowser(url, { logger: log })) log(`已请求系统浏览器打开：${url}`);
 }
 
 /* ------------------------------------------------------------ 生命周期 */
@@ -1357,17 +1350,10 @@ function portFromUrl(url) {
   }
 }
 
+// 端口反查监听 PID：Windows 用 netstat，mac/类 Unix 用 lsof，都在平台层里。
 function listenerPids(port) {
-  if (!port || process.platform !== "win32") return [];
-  const netstat = spawnSync("netstat", ["-ano"], { encoding: "utf8", windowsHide: true });
-  if (netstat.status !== 0) return [];
-  const pids = new Set();
-  for (const line of String(netstat.stdout || "").split(/\r?\n/)) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 5 || parts[3] !== "LISTENING" || !parts[1].endsWith(`:${port}`)) continue;
-    if (/^\d+$/.test(parts[4])) pids.add(parts[4]);
-  }
-  return [...pids];
+  if (!port) return [];
+  return platformListenerPids(port);
 }
 
 export async function comfyListenerPidsForKill(targetUrl, { probe = probeComfy, listeners = listenerPids } = {}) {
@@ -1390,11 +1376,18 @@ export async function comfyListenerPidsForKill(targetUrl, { probe = probeComfy, 
   return after;
 }
 
+// mac 的已用内存：Activity Monitor 口径（active + wired + compressed）。
+// os.freemem() 会把可回收的 inactive/speculative 页算成「不可用」，
+// 反推出来是「24GB 机器已用 23.9GB」这种假读数。
+function macMemoryUsage() {
+  return memoryUsage(totalMemoryBytes());
+}
+
 function readSystemStats() {
   let gpu = [];
   let gpuError = null;
-  try {
-    if (process.platform === "win32") {
+  if (process.platform === "win32") {
+    try {
       const result = spawnSync(
         "nvidia-smi",
         ["--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
@@ -1416,17 +1409,42 @@ function readSystemStats() {
             temperature: Number(temperature) || 0,
           };
         });
+    } catch (error) {
+      gpuError = error?.message || String(error);
     }
-  } catch (error) {
-    gpuError = error?.message || String(error);
+  } else {
+    // mac 上根本没有 nvidia-smi。用它当错误只会得到一句永远为真的「显存信息不可用」。
+    // 统一内存折算成同一批字段（memoryUsedMb / memoryTotalMb），前端不用改。
+    // 已用量走 macMemoryUsage()（Activity Monitor 口径），不是 os.freemem() 反推。
+    const sysctlTotal = totalMemoryBytes();
+    const totalBytes = sysctlTotal > 0 ? sysctlTotal : os.totalmem();
+    const usage = macMemoryUsage();
+    const usedBytes = usage ? usage.usedBytes : 0;
+    const freeBytes = usage ? usage.freeBytes : totalBytes;
+    const { chip } = machineInfo();
+    if (totalBytes > 0) {
+      gpu = [
+        {
+          index: 0,
+          name: `${chip || "Apple Silicon"}（统一内存）`,
+          memoryUsedMb: Math.round(usedBytes / 1024 / 1024),
+          memoryTotalMb: Math.round(totalBytes / 1024 / 1024),
+          utilization: 0,
+          temperature: 0,
+        },
+      ];
+    }
   }
-  const totalBytes = os.totalmem();
-  const freeBytes = os.freemem();
+  const totalBytes = process.platform === "win32" ? os.totalmem() : totalMemoryBytes() || os.totalmem();
+  const macUsage = process.platform === "win32" ? null : macMemoryUsage();
+  const freeBytes = macUsage ? macUsage.freeBytes : os.freemem();
+  const usedBytes = macUsage ? macUsage.usedBytes : Math.max(0, totalBytes - os.freemem());
   return {
     at: new Date().toISOString(),
     gpu,
     gpuError,
-    ram: { totalBytes, freeBytes, usedBytes: Math.max(0, totalBytes - freeBytes) },
+    unifiedMemory: process.platform !== "win32",
+    ram: { totalBytes, freeBytes, usedBytes },
   };
 }
 
@@ -1434,10 +1452,6 @@ function readSystemStats() {
 async function stopAdoptedComfyProcess(label) {
   const port = portFromUrl(state.adoptedComfyUrl);
   if (!port) return false;
-  if (process.platform !== "win32") {
-    log(`接管的 ${label}（端口 ${port}）未自动停止，请手动处理`, "WARN");
-    return false;
-  }
   let pids;
   try {
     pids = await comfyListenerPidsForKill(state.adoptedComfyUrl);
@@ -1447,8 +1461,10 @@ async function stopAdoptedComfyProcess(label) {
   }
   let stopped = false;
   for (const pid of pids) {
-    const result = spawnSync("taskkill", ["/PID", pid, "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    if (result.status === 0) {
+    // 接管来的进程不是我们 spawn 的，pid 不是我们的进程组 ——
+    // 只能在 ppid 树上找它自己的子孙，绝不能对 -pid 发信号。
+    const result = await terminateTree(pid, { groupLeader: false, logger: log });
+    if (result.ok) {
       log(`已停止接管的 ${label}（PID ${pid}，端口 ${port}）`);
       stopped = true;
     } else {
@@ -1458,24 +1474,23 @@ async function stopAdoptedComfyProcess(label) {
   return stopped;
 }
 
-function killOurChild(child, label) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+/**
+ * 结束本启动器拉起的子进程。
+ * detached 拉起的（ComfyUI）按进程组杀，孙进程一起走；网关不是 detach 的，
+ * 按单进程杀 —— 对 `-pid` 发信号会打到启动器自己的组。
+ */
+async function killOurChild(child, label) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return false;
   const pid = child.pid;
-  if (!pid) return;
+  if (!pid) return false;
   try {
-    if (process.platform === "win32") {
-      const r = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      if (r.status === 0) log(`已停止本启动器启动的 ${label}（PID ${pid}）`);
-      else log(`停止 ${label}（PID ${pid}）失败，可手动处理`, "WARN");
-    } else {
-      child.kill("SIGTERM");
-      log(`已停止本启动器启动的 ${label}（PID ${pid}）`);
-    }
+    const result = await terminateTree(pid, { groupLeader: Boolean(child.spawnargs && child.__detached), logger: log });
+    if (result.ok) log(`已停止本启动器启动的 ${label}（PID ${pid}）`);
+    else log(`停止 ${label}（PID ${pid}）失败，可手动处理`, "WARN");
+    return result.ok;
   } catch (err) {
     log(`停止 ${label} 失败：${err.message}`, "WARN");
+    return false;
   }
 }
 
@@ -1543,7 +1558,7 @@ async function stopGatewayChild(child, cfg) {
   } catch (error) {
     log(`网关优雅停机请求失败：${error.message}`, "WARN");
   }
-  killOurChild(child, "网关");
+  await killOurChild(child, "网关");
 }
 
 async function shutdown(exitCode = 0, reason = "", { stopAdoptedComfy = false } = {}) {
@@ -1579,9 +1594,9 @@ async function shutdown(exitCode = 0, reason = "", { stopAdoptedComfy = false } 
     const gatewayChild = state.gatewayChild;
     state.gatewayChild = null;
     if (state.gatewayUrl) await stopGatewayChild(gatewayChild, { gatewayUrl: state.gatewayUrl });
-    else killOurChild(gatewayChild, "网关");
+    else await killOurChild(gatewayChild, "网关");
   }
-  killOurChild(state.comfyChild, "ComfyUI");
+  await killOurChild(state.comfyChild, "ComfyUI");
   const adoptedComfyStopped = !state.comfyChild && stopAdoptedComfy && state.adoptedComfyUrl ? await stopAdoptedComfyProcess("ComfyUI") : false;
   if (adoptedComfyStopped) log("已退出。接管的网关未被触碰；接管的 ComfyUI 已按要求停止。");
   else log("已退出。接管（非本启动器启动）的服务未被触碰。");
@@ -1679,10 +1694,10 @@ async function restartComfy(cfg) {
     const pids = await comfyListenerPidsForKill(targetUrl);
     const killStarted = Date.now();
     for (const pid of pids) {
-      const result = spawnSync("taskkill", ["/PID", pid, "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      log(result.status === 0 ? `已强制停止 ComfyUI（PID ${pid}）` : `停止 ComfyUI（PID ${pid}）失败`, result.status === 0 ? "INFO" : "WARN");
+      const result = await terminateTree(pid, { groupLeader: false, logger: log });
+      log(result.ok ? `已强制停止 ComfyUI（PID ${pid}）` : `停止 ComfyUI（PID ${pid}）失败`, result.ok ? "INFO" : "WARN");
     }
-    killOurChild(state.comfyChild, "ComfyUI");
+    await killOurChild(state.comfyChild, "ComfyUI");
     state.comfyChild = null;
     report.steps.push({ name: "停止 ComfyUI", pids, durationMs: Date.now() - killStarted });
 
@@ -1737,7 +1752,7 @@ async function restartComfy(cfg) {
     return report;
   } catch (error) {
     try {
-      killOurChild(state.comfyChild, "ComfyUI");
+      await killOurChild(state.comfyChild, "ComfyUI");
     } catch {
       /* 失败清理不覆盖原始错误 */
     }
@@ -2131,4 +2146,4 @@ if (invokedDirectly) {
   });
 }
 
-export { comfyInstallInfo, resolveLaunchPlan, comfyPortCandidates, detectComfy, probeAnyComfy, listenCanvasServer, isLoopbackHost, normalizeHost, browseHostFor, requestGatewayShutdown, createCanvasServer };
+export { comfyInstallInfo, resolveLaunchPlan, findComfyInstall, comfyPortCandidates, detectComfy, probeAnyComfy, listenCanvasServer, isLoopbackHost, normalizeHost, browseHostFor, requestGatewayShutdown, createCanvasServer };
