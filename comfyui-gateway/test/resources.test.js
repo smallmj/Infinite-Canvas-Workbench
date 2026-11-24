@@ -1814,7 +1814,10 @@ test("sage wheel matrix selects by python, torch and cuda", () => {
             { python: ">=3.9", torch: ">=2.7.1,<2.8.0", cuda: "12.8", url: "cu128-2.7.1" },
         ],
     };
-    const pick = (python, torch, cuda) => selectPipWheelForRuntime(resource, { python, torch, cuda })?.url || "";
+    // 这套夹具是 Windows/CUDA 轮：选轮语义本身与平台无关，但平台过滤会先把
+    // CUDA 轮从非 Windows 平台剔掉，所以要显式声明平台才是在测「按 python/torch/cuda 匹配」。
+    // mac 上的过滤行为由 pip-platform-gap.test.js 覆盖。
+    const pick = (python, torch, cuda) => selectPipWheelForRuntime(resource, { python, torch, cuda }, { platform: "win32" })?.url || "";
     assert.equal(pick("3.12", "2.12.0+cu130", "13.0"), "cu130-2.10");
     assert.equal(pick("3.12", "2.9.1+cu130", "13.0"), "cu130-2.9.1");
     assert.equal(pick("3.12", "2.9.0+cu130", "13.0"), "cu130-2.9.0");
@@ -1847,7 +1850,7 @@ test("release index includes sage runtime in every H3 workflow", () => {
     assert.equal(sage.module, "sageattention");
     assert.equal(sage.wheelMatrix.length, 10);
     assert.ok(sage.wheelMatrix.every((item) => item.url && item.sha256 && item.size > 0));
-    const pick = (runtime) => selectPipWheelForRuntime(sage, runtime)?.url || "";
+    const pick = (runtime) => selectPipWheelForRuntime(sage, runtime, { platform: "win32" })?.url || "";
     assert.match(pick({ python: "3.12", torch: "2.9.1+cu130", cuda: "13.0" }), /cu130torch2.9.1.post6/);
     assert.match(pick({ python: "3.12", torch: "2.12.0+cu130", cuda: "13.0" }), /cu130torch2.10.0andhigher.post6/);
     assert.match(pick({ python: "3.12", torch: "2.8.0+cu128", cuda: "12.8" }), /cu128torch2.8.0.post3/);
