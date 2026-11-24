@@ -14,6 +14,7 @@ import { createAssistantManager } from "./assistant.js";
 import { attachAssistantProxy, withAssistantProxyUrl } from "./assistant-proxy.js"; /* rp1105e */
 import { createComfyBridge } from "./comfy-bridge.js";
 import { createComfyClient } from "./comfy-client.js";
+import { createConnectionStore, probeOwnership, remoteWriteRefusal, requiredLayerFor, resolveCapabilities } from "./comfy-connection.js";
 import { createLogger, loadConfig } from "./config.js";
 import { describeAutoDirectories, detectComfyLayout, directoryLoadReport, manualCustomNodeRoots, normalizeDirectorySettings, saveDirectorySettings, scanDirectories, validateDirectorySettings, writeManagedExtraPaths } from "./directories.js";
 import { pickFolder } from "./folder-picker.js";
@@ -612,6 +613,22 @@ export async function createGatewayApp(overrides = {}) {
   } catch (error) {
     logger.warn(`恢复升级前工作流失败：${error.message}`);
   }
+  // 连接配置的真源：data/comfy-connection.json。启动器只给首次默认值，之后改配置不用重启网关。
+  const connections = createConnectionStore({
+    dataDir: config.dataDir,
+    logger,
+    defaults: {
+      mode: config.comfyConnectionMode,
+      url: config.comfyUrl,
+      token: config.comfyToken,
+      comfyDir: config.comfyDir,
+      allowOverseas: config.allowOverseasSources,
+      mpsMemoryRatio: config.mpsMemoryRatio,
+    },
+  });
+  await connections.load();
+  // 配置文件里已经有地址时，它以配置文件为准（启动器注入的 COMFY_URL 只是默认值）。
+  if (connections.get().url) config.comfyUrl = connections.get().url;
   const previewHub = createPreviewHub({ comfyUrl: () => comfy.baseUrl(), logger });
   const comfy = createComfyClient({
     baseUrl: config.comfyUrl,
@@ -704,6 +721,29 @@ export async function createGatewayApp(overrides = {}) {
   const resources = createResourceManager({ config, setup, registry, logger, workflowVisibility, mainModels });
   await resources.init();
   setup.setRuntimeProblemProvider?.((workflowId) => resources.runtimeProblemsFor(workflowId));
+
+  /* --------------------------------------------------- 连接模式与能力矩阵 */
+
+  // 每次读取都重新问一遍启动器：它是否持有该执行端的子进程。
+  // 这是判定所有权的唯一来源，查不到就把所有权判为「无」。
+  async function currentCapabilities() {
+    const connection = connections.get();
+    const ownership = await probeOwnership({ controlUrl: config.launcherControlUrl });
+    const localRoot = resources.comfyRoot?.() || config.comfyDir || "";
+    return { connection, capabilities: resolveCapabilities({ connection, ownership, localRoot }) };
+  }
+
+  // 远端模式下资源层/控制层的整块拒绝：409 + 可读原因，绝不静默成功。
+  const requireLayer = (capabilities, layer) => {
+    const denial = layerDenial(capabilities, layer);
+    if (!denial) return;
+    throw new HttpError(denial.message, { status: denial.status, code: denial.code, details: denial.details });
+  };
+  const denyInRemote = (capabilities, layer, code) => {
+    const denial = layerDenial(capabilities, layer);
+    if (!denial) return;
+    throw new HttpError(denial.message, { status: denial.status, code: code || denial.code, details: denial.details });
+  };
   // 启动器只靠端口接管 ComfyUI 时可能拿不到安装目录；自由卡片仍应能工作。
   async function resolveFreeWorkflowsDir() {
     const collect = (folderPaths) =>
@@ -865,6 +905,28 @@ export async function createGatewayApp(overrides = {}) {
     limits: { fileSize: config.maxUploadBytes, files: 12 },
   });
 
+  // 远端模式下资源层/控制层的写操作整块拒绝：中间件集中挡，避免每个路由各写一遍
+  // 而且漏掉一个。读接口照常放行（画布仍能列模型、提交任务）。
+  app.use(async (req, res, next) => {
+    try {
+      const layer = requiredLayerFor(req.method, req.path);
+      if (!layer) return next();
+      const { capabilities } = await currentCapabilities();
+      const refusal = remoteWriteRefusal(capabilities, layer);
+      if (!refusal) return next();
+      res.status(refusal.status).json(
+        jsonError(refusal.message, {
+          status: refusal.status,
+          code: refusal.code,
+          type: "invalid_request_error",
+          details: refusal.details,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.get("/health", async (_req, res) => {
     const reachable = await Promise.race([comfy.isReachable(), sleep(60000).then(() => false)]);
     const setupStatus = setup.status();
@@ -893,6 +955,45 @@ export async function createGatewayApp(overrides = {}) {
   app.get("/api/setup/status", (_req, res) => {
     // revision 是 SSE 变更序列号，setup.revision 是最近一次成功提交的扫描代际。
     res.json({ ok: true, status: setup.status(), comfyUrl: comfy.baseUrl(), revision: modelEvents.snapshot().revision });
+  });
+
+  // 连接配置：画布设置页与 /admin 读写的都是这一份，持久化在 data/comfy-connection.json。
+  app.get("/api/comfy-connection", async (_req, res) => {
+    const { connection, capabilities } = await currentCapabilities();
+    res.json({ ok: true, connection, capabilities, reachable: await comfy.isReachable() });
+  });
+
+  app.put("/api/comfy-connection", async (req, res) => {
+    const body = req.body || {};
+    const before = connections.get();
+    const connection = await connections.set({
+      mode: body.mode === undefined ? before.mode : String(body.mode || "").trim().toLowerCase(),
+      url: body.url === undefined ? before.url : String(body.url || ""),
+      token: body.token === undefined ? before.token : String(body.token || ""),
+      comfyDir: body.comfyDir === undefined ? before.comfyDir : String(body.comfyDir || ""),
+      allowOverseas: body.allowOverseas === undefined ? before.allowOverseas : body.allowOverseas === true,
+      mpsMemoryRatio: body.mpsMemoryRatio === undefined ? before.mpsMemoryRatio : Number(body.mpsMemoryRatio),
+    });
+    // 即时生效：地址真的切过去，依赖旧地址的组件都读 comfy.baseUrl()，一起跟着换。
+    if (connection.url) {
+      comfy.setBaseUrl(connection.url);
+      config.comfyUrl = connection.url;
+      // 状态里那份地址也要跟着走，否则 /api/setup/status 会报旧地址。
+      setup.state.comfyUrl = connection.url;
+    }
+    if (connection.comfyDir && connection.comfyDir !== config.comfyDir) {
+      config.comfyDir = connection.comfyDir;
+    }
+    logger.info(`连接配置已更新：mode=${connection.mode} url=${connection.url}${connection.comfyDir ? ` comfyDir=${connection.comfyDir}` : ""}`);
+    const capabilities = resolveCapabilities({
+      connection,
+      ownership: await probeOwnership({ controlUrl: config.launcherControlUrl }),
+      localRoot: resources.comfyRoot?.() || config.comfyDir || "",
+    });
+    // 可达性与能力矩阵跟着新配置立刻重算，用户不用再点一次「刷新」。
+    const reachable = await comfy.isReachable();
+    if (reachable) void setup.scan("connection-change").catch(() => {});
+    res.json({ ok: true, connection, capabilities, reachable });
   });
 
   app.get("/api/setup/diagnostics", async (req, res) => {

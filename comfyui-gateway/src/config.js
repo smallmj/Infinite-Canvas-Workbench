@@ -52,6 +52,14 @@ export function loadConfig(overrides = {}) {
     host,
     comfyUrl: String(overrides.comfyUrl ?? process.env.COMFY_URL ?? "http://127.0.0.1:8188").replace(/\/+$/, ""),
     comfyDir: String(overrides.comfyDir ?? process.env.COMFYUI_DIR ?? "").trim(),
+    // 连接配置的首次默认值：启动器/环境变量只提供这里，真源是 data/comfy-connection.json。
+    comfyConnectionMode: String(overrides.comfyConnectionMode ?? process.env.COMFY_CONNECTION_MODE ?? "").trim().toLowerCase(),
+    comfyToken: String(overrides.comfyToken ?? process.env.COMFY_TOKEN ?? "").trim(),
+    allowOverseasSources:
+      overrides.allowOverseasSources === undefined
+        ? String(process.env.ALLOW_OVERSEAS_SOURCES || "").trim() === "1"
+        : overrides.allowOverseasSources === true || overrides.allowOverseasSources === "1",
+    mpsMemoryRatio: num(overrides.mpsMemoryRatio ?? process.env.MPS_MEMORY_RATIO, 0.6),
     comfyFrontendDir: String(overrides.comfyFrontendDir ?? process.env.COMFY_FRONTEND_DIR ?? "").trim(),
     comfyWorkflowsDir: String(overrides.comfyWorkflowsDir ?? process.env.COMFY_WORKFLOWS_DIR ?? "").trim(),
     scanOnStart: overrides.scanOnStart ?? process.env.SCAN_ON_START !== "0",
