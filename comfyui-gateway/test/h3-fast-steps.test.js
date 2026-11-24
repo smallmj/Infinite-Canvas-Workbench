@@ -18,7 +18,13 @@ function pdmdPositions() {
     return match[1].split(",").map((value) => value.trim()).filter(Boolean);
 }
 
-test("H3 fast draft is two steps and public copy matches the workflow", () => {
+// workflows/h3-fast-draft.json 是本地实验产物（.gitignore「极速草稿为本地实验，不进发布」），
+// 任何 clone 里都没有它。没有该文件就显式跳过，有该文件的机器照旧执行。
+const fastDraftSkip = fs.existsSync(workflowPath)
+    ? false
+    : "需要本地的 workflows/h3-fast-draft.json（本地实验产物，未入库）";
+
+test("H3 fast draft is two steps and public copy matches the workflow", { skip: fastDraftSkip }, () => {
     const workflow = JSON.parse(fs.readFileSync(workflowPath, "utf8"));
     const loader = Object.values(workflow).find((node) => node?.inputs?.sampling_contract_override);
     assert.ok(loader, "h3-fast-draft.json 缺少 sampling_contract_override");
