@@ -54,6 +54,16 @@ ${exitAfterMs ? `setTimeout(() => process.exit(0), ${exitAfterMs});` : ""}
     return root;
 }
 
+async function waitForStatus(manager, predicate, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    let snapshot = await manager.status();
+    while (!predicate(snapshot) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        snapshot = await manager.status();
+    }
+    return snapshot;
+}
+
 function configFor(root) {
     return {
         appRoot: root,
@@ -222,7 +232,11 @@ test("assistant manager starts on demand, reuses and stops", async () => {
 
         const second = await manager.ensure();
         assert.equal(second.ok, true);
-        assert.equal(second.reused, true);
+        // v0.25.0 起 ensure 不再返回 reused 标记，而是立刻回一条当前快照
+        // （state/starting/online 供桌宠显示「正在拉起/成功/失败」三态）。
+        // 「复用同一个进程」这个行为改为直接观察 pid：换进程就是重新拉起。
+        assert.equal(second.pid, first.pid, "second ensure must reuse the running service");
+        assert.equal(second.running, true);
         assert.equal(second.url, first.url);
 
         const online = await manager.status();
@@ -275,10 +289,14 @@ test("healthy runtime update downloads, restarts and reports the new version", a
     const config = { ...configFor(root), launcherControlUrl: `http://127.0.0.1:${launcher.address().port}` };
     const manager = createAssistantManager({ config, logger: null, readyTimeoutMs: 3000 });
     try {
-        assert.equal((await manager.ensure()).ok, true);
+        const started = await manager.ensure();
+        assert.equal(started.ok, true);
         write(path.join(root, "update.json"), JSON.stringify({ assistantRuntime: { url: "http://mirror/runtime.zip", sha256: "a".repeat(64), runtimeVersion: "v0.24.10" } }));
         const passive = await manager.ensure();
-        assert.equal(passive.reused, true);
+        // 不请求下载时不能重启服务、也不能改走启动器解压：pid 不变 + 没有调用。
+        assert.equal(passive.ok, true);
+        assert.equal(passive.pid, started.pid, "a passive ensure must reuse the running service");
+        assert.equal(passive.running, true);
         assert.equal(calls.length, 0);
         const updated = await manager.ensure({ download: true });
         assert.equal(updated.ok, true);
@@ -328,11 +346,15 @@ test("assistant manager reports spawn failure", async () => {
     write(path.join(root, "assistant", "server.mjs"), "process.exit(42);\n");
     const manager = createAssistantManager({ config: configFor(root), logger: null, readyTimeoutMs: 3000 });
     try {
+        // v0.25.0 起启动是异步的：ensure 只负责把进程拉起来并立刻返回，
+        // 就绪/失败由后台监视器写进 status（桌宠要显示「正在拉起」而不是卡住 25 秒）。
+        // 所以「拉起失败」的断言点在 status，而不是 ensure 的返回值。
         const result = await manager.ensure();
-        assert.equal(result.ok, false);
-        assert.ok(result.error);
-        const status = await manager.status();
+        assert.equal(result.ok, true, "ensure returns as soon as the child is spawned");
+        const status = await waitForStatus(manager, (snapshot) => snapshot.running === false);
         assert.equal(status.running, false);
+        assert.equal(status.state, "failed", "a child that exits by itself must end up failed");
+        assert.match(String(status.error || ""), /退出/, "the exit reason must be readable");
     } finally {
         await manager.stop("cleanup");
         fs.rmSync(root, { recursive: true, force: true });
