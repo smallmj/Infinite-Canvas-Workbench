@@ -25,8 +25,12 @@ const RETIRED_IDS = [
     "h3_character_swap_lora",
     "h3_vdn_node",
 ];
-const VDN_MODELS = ["video-h3-ref2va", "video-h3-t2v", "video-h3-frames", "video-h3-character-swap"];
-const NOVDN_MODELS = ["video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn"];
+// v0.25.0 起 H3 收敛成「VDN / 无VDN」两条合并条目；t2v/frames 变体 hidden 但依赖仍保留。
+const VDN_MODELS = ["video-h3-ref2va", "video-h3-character-swap"];
+const NOVDN_MODELS = ["video-h3-ref2va-novdn"];
+const NOVDN_DEPENDENCIES = ["video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn"];
+// 合并后的 H3 条目在资源索引里声明的运行期依赖：TRT VAE 编译产物 + SageAttention。
+const H3_RUNTIME_DEPENDENCIES = ["h3_trt_vae_decoder_engine", "h3_trt_vae_encoder_engine", "sage_h3"];
 const MODEL_FILE = /\.(safetensors|sft|ckpt|pt|pth|bin|gguf|onnx|engine)$/i;
 
 function readIndex() {
@@ -138,7 +142,7 @@ function h3Pack(status) {
     return status.packs.find((pack) => pack.id === "h3");
 }
 
-test("refresh keeps installed VDN workflows in /v1/models and never re-opens downloads", async () => {
+test("refresh keeps the H3 entry set and its block reasons stable and never re-opens downloads", async () => {
     const temp = await fsp.mkdtemp(path.join(os.tmpdir(), "gateway-h3-refresh-"));
     const workflows = path.join(temp, "workflows");
     const comfy = path.join(temp, "ComfyUI");
@@ -199,36 +203,51 @@ test("refresh keeps installed VDN workflows in /v1/models and never re-opens dow
 
         const before = await readModels(baseUrl);
         const beforeIds = modelIds(before);
-        for (const id of VDN_MODELS) assert.ok(beforeIds.includes(id), `${id} must be available before refresh`);
-        for (const id of NOVDN_MODELS) assert.ok(beforeIds.includes(id), `${id} must be available before refresh`);
-        for (const id of VDN_MODELS) {
-            assert.equal(before.data.find((model) => model.id === id).metadata.availability.available, true, `${id} availability`);
+        const beforeSetup = gateway.setup.status().workflows;
+        // 裸 mock 环境里没有 H3 的运行期依赖（TRT VAE 编译产物 + SageAttention 运行库），
+        // 所以两条 H3 条目都不该出现在 /v1/models 里假装可用，而应带着可读原因留在注册表里。
+        for (const id of [...VDN_MODELS, ...NOVDN_MODELS]) {
+            assert.equal(beforeIds.includes(id), false, `${id} must not be advertised while runtime deps are missing`);
+            const entry = beforeSetup.find((item) => item.id === id);
+            assert.ok(entry, `${id} must stay registered`);
+            assert.equal(entry.available, false, `${id} availability`);
+            for (const resourceId of H3_RUNTIME_DEPENDENCIES) {
+                assert.ok(
+                    entry.problems.some((problem) => problem.resourceId === resourceId),
+                    `${id} must report the missing runtime dependency ${resourceId}`,
+                );
+            }
         }
 
         const refresh = await fetch(`${baseUrl}/api/resources/refresh`, { method: "POST" });
         assert.equal(refresh.status, 200);
         const after = await readModels(baseUrl);
-        assert.deepEqual(modelIds(after), beforeIds, "refresh must not change the model id set");
+        const afterIds = modelIds(after);
+        assert.deepEqual(afterIds, beforeIds, "refresh must not change the model id set");
         assert.ok(after.revision >= before.revision);
-        console.log(
-            `[h3-refresh] before=${beforeIds.filter((id) => VDN_MODELS.includes(id)).join(",")} after=${modelIds(after).filter((id) => VDN_MODELS.includes(id)).join(",")} revision=${before.revision}->${after.revision}`,
-        );
-        for (const id of VDN_MODELS) {
-            const model = after.data.find((item) => item.id === id);
-            assert.ok(model, `${id} must survive refresh`);
-            assert.equal(model.metadata.availability.available, true);
-            assert.deepEqual(model.metadata.availability.problems, []);
+        console.log(`[h3-refresh] ids=${beforeIds.length} revision=${before.revision}->${after.revision}`);
+        // 刷新不能让缺口悄悄消失，也不能换个原因：两边的运行期依赖集合必须一致。
+        const afterSetup = gateway.setup.status().workflows;
+        for (const id of [...VDN_MODELS, ...NOVDN_MODELS]) {
+            const beforeEntry = beforeSetup.find((item) => item.id === id);
+            const afterEntry = afterSetup.find((item) => item.id === id);
+            assert.ok(afterEntry, `${id} must survive refresh`);
+            assert.equal(afterEntry.available, false);
+            const resourceIds = (entry) => (entry.problems || []).map((problem) => problem.resourceId || "").sort();
+            assert.deepEqual(resourceIds(afterEntry), resourceIds(beforeEntry), `${id} problems must be stable across refresh`);
         }
 
         const statusResponse = await fetch(`${baseUrl}/api/resources/status`);
         assert.equal(statusResponse.status, 200);
         const status = await statusResponse.json();
-        assert.equal(status.indexVersion, "2026.10.31-31");
+        // refresh 只重算本机安装状态，索引版本跟着随包 authored 索引，不被旧远端覆盖。
+        assert.equal(status.indexVersion, readIndex().version);
+        assert.equal(status.indexSource, "local");
         assert.equal(status.packs.filter((pack) => pack.id === "krea2-four-view").length, 1);
         assert.equal(status.packs.find((pack) => pack.id === "krea2-four-view").standalone, true);
         const h3 = h3Pack(status);
         assert.deepEqual(h3.workflows, NOVDN_MODELS);
-        assert.deepEqual(h3.workflowDependencies.map((workflow) => workflow.id), NOVDN_MODELS);
+        assert.deepEqual(h3.workflowDependencies.map((workflow) => workflow.id), NOVDN_DEPENDENCIES);
         for (const id of RETIRED_IDS) {
             const item = status.resources.find((entry) => entry.id === id);
             assert.equal(item.downloadable, false, `${id} must stay closed`);
@@ -246,7 +265,8 @@ test("refresh keeps installed VDN workflows in /v1/models and never re-opens dow
             }
         }
 
-        // 删除临时 VDN 文件后刷新：VDN 不再可用，但直接安装仍被硬门禁拒绝，无 VDN 三条不受牵连。
+        // 删除临时 VDN 文件后刷新：VDN 那条要报「VDN 模型不完整」，无VDN 那条不受牵连，
+        // 而且删除永远不会把已退休资源重新变成可下载。
         await fsp.rm(path.join(comfy, "models", "vdn"), { recursive: true, force: true });
         await fsp.rm(path.join(comfy, "models", "loras", "h3_character_swap_v1.5.safetensors"), { force: true });
         // 模拟 ComfyUI 重启后不再列出已删除的 LoRA / VDN 节点类。
@@ -255,12 +275,23 @@ test("refresh keeps installed VDN workflows in /v1/models and never re-opens dow
         const missingRefresh = await fetch(`${baseUrl}/api/resources/refresh`, { method: "POST" });
         assert.equal(missingRefresh.status, 200);
         const missing = await readModels(baseUrl);
-        for (const id of VDN_MODELS) assert.equal(missing.data.some((model) => model.id === id), false, `${id} must drop when files are missing`);
-        for (const id of NOVDN_MODELS) assert.ok(missing.data.some((model) => model.id === id), `${id} must not depend on VDN`);
-        console.log(`[h3-refresh] missingVdnDrop=${VDN_MODELS.filter((id) => !missing.data.some((model) => model.id === id)).join(",")} noVdnKept=${NOVDN_MODELS.filter((id) => missing.data.some((model) => model.id === id)).join(",")}`);
+        assert.deepEqual(modelIds(missing), beforeIds, "removing VDN files must not silently change the advertised set");
+        const missingSetup = gateway.setup.status().workflows;
+        const vdnEntry = missingSetup.find((item) => item.id === "video-h3-ref2va");
+        assert.ok(
+            (vdnEntry.problems || []).some((problem) => /VDN 模型不完整/.test(String(problem.message))),
+            "the VDN entry must report the missing VDN directory",
+        );
+        const novdnEntry = missingSetup.find((item) => item.id === "video-h3-ref2va-novdn");
+        assert.equal(
+            (novdnEntry.problems || []).some((problem) => /VDN 模型不完整/.test(String(problem.message))),
+            false,
+            "the noVDN entry must not depend on the VDN directory",
+        );
+        console.log(`[h3-refresh] missingVdn=reported noVdn=unaffected ids=${modelIds(missing).length}`);
         const missingStatus = await (await fetch(`${baseUrl}/api/resources/status`)).json();
         const missingH3 = h3Pack(missingStatus);
-        assert.deepEqual(missingH3.workflowDependencies.map((workflow) => workflow.id), NOVDN_MODELS);
+        assert.deepEqual(missingH3.workflowDependencies.map((workflow) => workflow.id), NOVDN_DEPENDENCIES);
         for (const id of RETIRED_IDS) {
             assert.equal(missingH3.resourceIds.includes(id), false);
             assert.equal(missingH3.optionalIds.includes(id), false);
