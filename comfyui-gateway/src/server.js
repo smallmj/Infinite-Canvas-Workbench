@@ -719,7 +719,18 @@ export async function createGatewayApp(overrides = {}) {
   if (config.allowRemote && !config.gatewayToken) {
     logger.warn("ALLOW_REMOTE=1 但未设置 GATEWAY_TOKEN：接口无令牌保护，仅可在可信内网使用，不要映射到公网。");
   }
-  const resources = createResourceManager({ config, setup, registry, logger, workflowVisibility, mainModels });
+  const resources = createResourceManager({
+    config,
+    setup,
+    registry,
+    logger,
+    workflowVisibility,
+    mainModels,
+    // 连接模式与「允许国外源」都取自连接配置（真源是 data/comfy-connection.json），
+    // 用闭包读而不是取值快照：设置页改完即时生效，不需要重建资源管理器。
+    connectionMode: () => connections.get().mode || "",
+    allowOverseas: () => connections.get().allowOverseas === true,
+  });
   await resources.init();
   setup.setRuntimeProblemProvider?.((workflowId) => resources.runtimeProblemsFor(workflowId));
 
