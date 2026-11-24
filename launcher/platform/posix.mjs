@@ -95,20 +95,32 @@ export async function terminateTree(pid, { groupLeader = false, graceMs = 4000, 
   const descendants = groupLeader ? [] : processTree(own);
   const members = groupLeader ? [own] : [own, ...descendants];
 
+  // 按组杀时不能只看组长死没死：组长先退出而孙进程忽略 SIGTERM 是常见情形，
+  // 只看 pid 会把它当成「已清理干净」。这里直接问整个进程组还在不在。
+  const stillRunning = () => {
+    if (groupLeader) {
+      try {
+        process.kill(-Number(own), 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return members.some((member) => alive(Number(member)));
+  };
+
   signal(target);
   if (!groupLeader) for (const child of descendants.reverse()) signal(Number(child));
 
   const deadline = Date.now() + Math.max(0, graceMs);
   while (Date.now() < deadline) {
-    if (!members.some((member) => alive(Number(member)))) {
-      return { ok: true, killed: members, escalated: false };
-    }
+    if (!stillRunning()) return { ok: true, killed: members, escalated: false };
     await delay(100);
   }
 
   // 宽限用完还活着：整组或逐个强杀。
   let escalated = false;
-  if (members.some((member) => alive(Number(member)))) {
+  if (stillRunning()) {
     escalated = true;
     if (groupLeader) signalHard(target);
     else {
@@ -117,16 +129,6 @@ export async function terminateTree(pid, { groupLeader = false, graceMs = 4000, 
     }
   }
   return { ok: true, killed: members, escalated };
-}
-
-/** 给一个已退出/已杀掉的子进程收尾，避免僵尸占着 PID。 */
-export function reap(child) {
-  if (!child) return;
-  try {
-    if (typeof child.kill === "function" && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-  } catch {
-    /* 已经没了 */
-  }
 }
 
 /* --------------------------------------------------------------- 子进程 */

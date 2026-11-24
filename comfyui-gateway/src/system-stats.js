@@ -3,7 +3,6 @@ import path from "node:path";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 
-
 const execFileAsync = promisify(execFile);
 const GPU_FIELDS = "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu";
 const GPU_TIMEOUT_MS = 8000;
@@ -51,15 +50,6 @@ export function unifiedMemoryGpu(source) {
 
 function isAppleSilicon() {
   return process.platform === "darwin";
-}
-
-/** mac 上的可用内存档位：统一内存 × 折算比例（默认 0.6），只用于推荐勾选。 */
-export function unifiedMemoryBudgetGb({ totalBytes, ratio = 0.6 } = {}) {
-  const total = Number(totalBytes);
-  const factor = Number(ratio);
-  if (!Number.isFinite(total) || total <= 0) return 0;
-  const safeRatio = Number.isFinite(factor) && factor > 0 && factor <= 1 ? factor : 0.6;
-  return Math.round((total / 1024 ** 3) * safeRatio * 10) / 10;
 }
 
 async function readGpu() {

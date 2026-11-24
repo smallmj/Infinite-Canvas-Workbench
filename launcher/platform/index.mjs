@@ -13,8 +13,6 @@ export const platform = process.platform === "win32" ? "win32" : "posix";
 export const {
   listenerPids,
   terminateTree,
-  processTree,
-  reap,
   spawnOptions,
   openBrowser,
   extractArchive,

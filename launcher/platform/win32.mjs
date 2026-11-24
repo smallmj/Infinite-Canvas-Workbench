@@ -52,10 +52,6 @@ export async function terminateTree(pid, { groupLeader = false, graceMs = 0, log
   return { ok: true, killed: [String(target)], escalated: true };
 }
 
-export function reap(child) {
-  void child;
-}
-
 /* --------------------------------------------------------------- 子进程 */
 
 export function spawnOptions({ cwd, detached = false, windowsHide = false, stdio = "ignore" }) {

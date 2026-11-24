@@ -601,7 +601,7 @@ async function listenCanvasServer(cfg, preferredPort) {
 
 function spawnComfy(plan, port = COMFY_PORT_FIRST) {
   // detached 是必须的：执行端要成为自己的进程组组长，结束时才能按组把孙进程一起带走。
-  let options = spawnOptions({ cwd: plan.cwd, detached: true, stdio: "ignore", windowsHide: plan.kind !== "script" });
+  const options = spawnOptions({ cwd: plan.cwd, detached: true, stdio: "ignore", windowsHide: plan.kind !== "script" });
   let child;
   if (plan.kind === "python") {
     // 只绑回环，绝不开 0.0.0.0。

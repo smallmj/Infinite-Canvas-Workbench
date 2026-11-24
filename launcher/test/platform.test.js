@@ -171,3 +171,74 @@ test("a foreign process is not killed when it is not a group we created", { skip
     }
   }
 });
+
+// 组长先退出、孙进程忽略 SIGTERM：只检查组长 pid 会误判成「清理干净」。
+// 必须问整个进程组还在不在，并在宽限后升级到 SIGKILL。
+test("a grandchild that ignores SIGTERM is still killed after the grace period", { skip: posixOnly }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { terminateTree } = await import("../platform/posix.mjs");
+  const fsp = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "killtree-hang-"));
+  const pidFile = path.join(dir, "gc.pid");
+  // 孙进程忽略 SIGTERM，只有 SIGKILL 能带走它。
+  const parentScript = `
+    const { spawn } = require("node:child_process");
+    const fs = require("node:fs");
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setTimeout(()=>{},600000)"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    setTimeout(() => {}, 600000);
+  `;
+  const parent = spawn(process.execPath, ["-e", parentScript], { detached: true, stdio: "ignore" });
+  parent.unref();
+
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let grandchildPid = 0;
+  try {
+    for (let i = 0; i < 100 && !grandchildPid; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      try {
+        grandchildPid = Number((await fsp.readFile(pidFile, "utf8")).trim()) || 0;
+      } catch {
+        /* 还没写出来 */
+      }
+    }
+    assert.ok(grandchildPid > 0);
+
+    const result = await terminateTree(parent.pid, { groupLeader: true, graceMs: 1200, logger: () => {} });
+    assert.equal(result.ok, true);
+    assert.equal(result.escalated, true, "孙进程忽略 SIGTERM 时必须升级到 SIGKILL");
+
+    for (let i = 0; i < 40; i += 1) {
+      if (!alive(grandchildPid)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(alive(grandchildPid), false, "忽略 SIGTERM 的孙进程也必须被清掉");
+  } finally {
+    for (const pid of [grandchildPid, parent.pid]) {
+      if (pid && alive(pid)) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          /* ignore */
+        }
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
