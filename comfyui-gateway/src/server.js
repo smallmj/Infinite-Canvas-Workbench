@@ -15,6 +15,7 @@ import { attachAssistantProxy, withAssistantProxyUrl } from "./assistant-proxy.j
 import { createComfyBridge } from "./comfy-bridge.js";
 import { createComfyClient } from "./comfy-client.js";
 import { createConnectionStore, probeOwnership, remoteWriteRefusal, requiredLayerFor, resolveCapabilities } from "./comfy-connection.js";
+import { planRestart, requestManagerReboot } from "./restart-chain.js";
 import { createLogger, loadConfig } from "./config.js";
 import { describeAutoDirectories, detectComfyLayout, directoryLoadReport, manualCustomNodeRoots, normalizeDirectorySettings, saveDirectorySettings, scanDirectories, validateDirectorySettings, writeManagedExtraPaths } from "./directories.js";
 import { pickFolder } from "./folder-picker.js";
@@ -718,7 +719,18 @@ export async function createGatewayApp(overrides = {}) {
   if (config.allowRemote && !config.gatewayToken) {
     logger.warn("ALLOW_REMOTE=1 但未设置 GATEWAY_TOKEN：接口无令牌保护，仅可在可信内网使用，不要映射到公网。");
   }
-  const resources = createResourceManager({ config, setup, registry, logger, workflowVisibility, mainModels });
+  const resources = createResourceManager({
+    config,
+    setup,
+    registry,
+    logger,
+    workflowVisibility,
+    mainModels,
+    // 连接模式与「允许国外源」都取自连接配置（真源是 data/comfy-connection.json），
+    // 用闭包读而不是取值快照：设置页改完即时生效，不需要重建资源管理器。
+    connectionMode: () => connections.get().mode || "",
+    allowOverseas: () => connections.get().allowOverseas === true,
+  });
   await resources.init();
   setup.setRuntimeProblemProvider?.((workflowId) => resources.runtimeProblemsFor(workflowId));
 
@@ -1254,25 +1266,92 @@ export async function createGatewayApp(overrides = {}) {
     res.json(await applyUpdate(config, { dryRun: req.body?.dryRun === true, force: req.body?.force === true }));
   });
 
+  // 重启降级链（PLAN §6.6）。三条路径都必须可解释，且都不自动关用户的窗口：
+  //   spawn  → 走启动器（它持有子进程）
+  //   adopt  → 先请执行端自带的 Manager reboot；不成返回 202 + 一个可选项
+  //   remote → 403
   app.post("/api/system/restart-comfy", async (_req, res) => {
-    if (!config.launcherControlUrl) {
-      throw new HttpError("启动器未运行，无法自动重启 ComfyUI", { status: 503, code: "launcher_unavailable" });
-    }
-    try {
-      const response = await fetch(`${config.launcherControlUrl}/restart-comfy`, {
-        method: "POST",
-        signal: AbortSignal.timeout(360000),
+    const { connection, capabilities } = await currentCapabilities();
+    if (capabilities.mode === "remote") {
+      throw new HttpError(`远端模式下不能重启执行端：${capabilities.layers.control?.reason || ""}`, {
+        status: 403,
+        code: "restart_remote_unavailable",
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || data.ok === false) {
-        throw new HttpError(data.error || "重启 ComfyUI 失败", { status: 502, code: "restart_failed", details: data });
-      }
-      lastOOM = null;
-      res.json(data);
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(`无法联系启动器：${error.message}`, { status: 503, code: "launcher_unreachable" });
     }
+    const plan = planRestart(
+      {
+        mode: capabilities.mode,
+        ownership: capabilities.ownership,
+        launcherReachable: capabilities.ownership?.launcherReachable === true,
+      },
+      { managerAvailable: true },
+    );
+
+    // 自己拉起的子进程：只有启动器能结束它并重新拉起，这是它存在的理由。
+    if (plan.action === "self-restart") {
+      if (!config.launcherControlUrl) {
+        throw new HttpError("启动器未运行，无法重启由工作台托管的执行端", { status: 503, code: "launcher_unavailable" });
+      }
+      try {
+        const response = await fetch(`${config.launcherControlUrl}/restart-comfy`, {
+          method: "POST",
+          signal: AbortSignal.timeout(360000),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) {
+          throw new HttpError(data.error || "重启 ComfyUI 失败", { status: 502, code: "restart_failed", details: data });
+        }
+        lastOOM = null;
+        res.json({ ...data, action: "self-restart", killsUserProcess: false });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(`无法联系启动器：${error.message}`, { status: 503, code: "launcher_unreachable" });
+      }
+      return;
+    }
+
+    if (plan.action === "manager-reboot") {
+      const result = await requestManagerReboot({ comfyUrl: comfy.baseUrl() });
+      if (result.ok) {
+        lastOOM = null;
+        res.json({
+          ok: true,
+          action: "manager-reboot",
+          killsUserProcess: false,
+          requiresUserAction: false,
+          message: plan.message,
+          detail: result.reason,
+        });
+        return;
+      }
+      // Manager 拒绝：降级成「给用户一个可点的动作」，绝不去 kill 人家自己开的进程。
+      const fallback = planRestart({ mode: "adopt" }, { managerAvailable: false, managerError: result.reason });
+      res.status(202).json({
+        ok: false,
+        action: fallback.action,
+        offerAdoption: true,
+        requiresUserAction: true,
+        killsUserProcess: false,
+        message: fallback.message,
+        reason: result.reason,
+      });
+      return;
+    }
+
+    if (plan.action === "offer-adoption") {
+      res.status(202).json({
+        ok: false,
+        action: plan.action,
+        offerAdoption: true,
+        requiresUserAction: true,
+        killsUserProcess: false,
+        message: plan.message,
+        reason: plan.reason,
+      });
+      return;
+    }
+
+    throw new HttpError(plan.message || "执行端无法重启", { status: 503, code: "restart_unavailable" });
   });
 
   app.post("/api/system/shutdown", (req, res) => {

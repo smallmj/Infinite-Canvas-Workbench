@@ -11,8 +11,9 @@ import { Transform } from "node:stream";
 import { findUnetLoader } from "./base-models.js";
 import { MODEL_LOADER_SPECS } from "./model-loaders.js";
 import { findSimilarModel, FUZZY_MODEL_EXTENSIONS } from "./model-match.js";
-import { collectModelRoots, clearExtraModelPathsCache } from "./model-paths.js";
+import { collectModelRoots, clearExtraModelPathsCache, desktopAppSupportDir, readDesktopSettings, resolveModelRootPlan } from "./model-paths.js";
 import { isManualModelCategory, manualCustomNodeRoots, manualModelRoots } from "./directories.js";
+import { classifyHost, selectDownloadSources } from "./resource-sources.js";
 import { nowIso, truncate, writeJsonAtomic } from "./util.js";
 
 const MODEL_DIRS = new Set(["diffusion_models", "text_encoders", "vae", "vae_approx", "loras", "checkpoints", "upscale_models", "latent_upscale_models", "vdn", "clip_vision", "clip_projections", "background_removal", "geometry_estimation", "LLM", "SEEDVR2"]);
@@ -237,6 +238,19 @@ function resolveComfyPython(config, root, { probeProcess = false } = {}) {
         if (value) candidates.push(value);
     };
     add(process.env.COMFY_PYTHON);
+    // POSIX 布局：Desktop 的实例用 <安装根>/ComfyUI/.venv，独立版另有 standalone-env。
+    // 这些路径在 Windows 上不存在，加了也不影响那边的行为。
+    const addPosix = (base) => {
+        add(path.join(base, ".venv", "bin", "python3"));
+        add(path.join(base, ".venv", "bin", "python"));
+        add(path.join(base, "venv", "bin", "python3"));
+        add(path.join(base, "venv", "bin", "python"));
+        add(path.join(base, "bin", "python3"));
+        add(path.join(base, "bin", "python"));
+        // <安装根>/standalone-env/bin/python3（Desktop 独立版）
+        add(path.join(path.dirname(base), "standalone-env", "bin", "python3"));
+        add(path.join(path.dirname(base), "standalone-env", "bin", "python"));
+    };
     const roots = [root, config.comfyDir].filter(Boolean);
     for (const base of roots) {
         add(path.join(base, "python.exe"));
@@ -254,11 +268,13 @@ function resolveComfyPython(config, root, { probeProcess = false } = {}) {
         add(path.join(base, "miniforge3", "python.exe"));
         add(path.join(base, "anaconda3", "python.exe"));
         add(pythonFromBat(path.join(base, "run_nvidia_gpu.bat")));
+        addPosix(base);
         try {
             const envs = path.join(base, "envs");
             for (const name of fs.readdirSync(envs)) {
                 add(path.join(envs, name, "python.exe"));
                 add(path.join(envs, name, "Scripts", "python.exe"));
+                add(path.join(envs, name, "bin", "python3"));
             }
         } catch {
             // 没有 conda envs 目录。
@@ -270,6 +286,7 @@ function resolveComfyPython(config, root, { probeProcess = false } = {}) {
         add(path.join(parent, "env", "python.exe"));
         add(path.join(parent, "env", "python", "python.exe"));
         add(path.join(parent, "env", "Scripts", "python.exe"));
+        add(path.join(parent, "standalone-env", "bin", "python3"));
         add(pythonFromBat(path.join(parent, "run_nvidia_gpu.bat")));
     }
     if (probeProcess) {
@@ -295,6 +312,32 @@ function normalizeSources(resource) {
         .map((source) => (typeof source === "string" ? { url: source } : source))
         .map((source) => ({ ...source, url: source?.url ? safeUrl(source.url) : "" }))
         .filter((source) => source.url || ((source.kind === "bundled" || source.kind === "bundled-dir") && source.path));
+}
+
+// 下载候选 = 按 §6.2 过滤后的源。`status()` 仍列出全部（并标注境外），
+// 但真正的网络请求只走这一份，避免「界面上看着有源、实际被静默跳过」。
+function downloadableSources(resource, allowOverseas) {
+    return selectDownloadSources(resource, { allowOverseas: Boolean(allowOverseas) });
+}
+
+/**
+ * 安装时要走的源；一个都不可用时给一句人话。
+ *
+ * 「只剩国外源」与「根本没配源」是两种完全不同的故障：前者用户只要打开开关
+ * 就能继续，所以必须点名是国外源被挡掉了，而不是报一句「没有配置下载源」。
+ */
+function installSources(resource, allowOverseas, { kind = "下载源" } = {}) {
+    const available = downloadableSources(resource, allowOverseas);
+    if (available.length) return available;
+    const all = normalizeSources(resource);
+    if (all.length && !allowOverseas) {
+        const hosts = [...new Set(all.map((source) => (source.url ? classifyHost(source.url) === "overseas" ? new URL(source.url).hostname : "" : "")).filter(Boolean))];
+        throw new Error(
+            `只有国外源，已在默认策略下跳过（${hosts.join("、") || "境外主机"}）。` +
+                `国内源不可用时可打开设置里的「允许国外源」再试。`,
+        );
+    }
+    throw new Error(`没有配置${kind}`);
 }
 
 function execFileText(file, args) {
@@ -454,7 +497,94 @@ function cudaMatches(value, expected) {
     return current === target || current.startsWith(`${target}.`);
 }
 
-export function selectPipWheelForRuntime(resource, runtime) {
+// 预编译轮的平台标签。索引里全部是 Windows/CUDA 产物，mac 上装不了——
+// 那是平台缺口，不是「缺资源」，两者对用户是两条完全不同的路。
+const WHEEL_PLATFORM_TAGS = {
+    windows: /(?:^|[-_.])(win_amd64|win32|win-arm64)(?:[-_.]|$)/i,
+    macos: /(?:^|[-_.])(macosx[_-][\w.]+|universal2|arm64)(?:[-_.]|$)/i,
+    pure: /(?:^|[-_.])(py\d*|py2\.py3)[-_]none[-_]any\.whl$/i,
+};
+
+function platformOf(runtime) {
+    if (runtime?.platform) return String(runtime.platform);
+    return process.platform;
+}
+
+function wheelPlatformTag(url) {
+    const name = String(url || "").split("/").pop() || "";
+    const file = decodeURIComponent(name).toLowerCase();
+    if (!file.endsWith(".whl")) return "unknown";
+    if (WHEEL_PLATFORM_TAGS.pure.test(file)) return "pure";
+    if (WHEEL_PLATFORM_TAGS.windows.test(file)) return "windows";
+    if (WHEEL_PLATFORM_TAGS.macos.test(file)) return "macos";
+    return "unknown";
+}
+
+/** 轮文件名里的具体平台段（win_amd64 / macosx_11_0_arm64 / any），用来说明缺口。 */
+function wheelPlatformDetail(url) {
+    const file = decodeURIComponent(String(url || "").split("/").pop() || "").toLowerCase();
+    if (!file.endsWith(".whl")) return "";
+    const parts = file.replace(/\.whl$/, "").split("-");
+    // wheel 名形如 name-version[-build]-python-abi-platform。
+    return parts.length >= 5 ? parts[parts.length - 1] : "";
+}
+
+function wheelUsable(entry, platform) {
+    const tag = wheelPlatformTag(entry?.url);
+    if (tag === "pure" || tag === "unknown") return true;
+    if (platform === "win32") return tag === "windows";
+    // darwin / linux 等非 Windows 平台：Windows 专用轮一律不可用。
+    return tag !== "windows";
+}
+
+function wheelIsCudaOnly(entry) {
+    // 带 cuda 约束的预编译轮是给 NVIDIA 显卡构建的：MPS 上没有路径。
+    if (entry?.cuda) return true;
+    return /(?:^|[-_.+])(cu\d{2,3})(?:[-_.]|$)/i.test(decodeURIComponent(String(entry?.url || "")));
+}
+
+/**
+ * 这台机器到底有没有可用的预编译轮。
+ *
+ * 返回 `null` = 有（或这条资源根本不靠预编译轮）；否则给一个**平台缺口**，
+ * 带 `kind: "platform"` 与可读原因。调用方据此把它排除出安装清单，
+ * 而不是等到 pip 报错再让用户去猜。
+ *
+ * 只对预编译轮生效：纯 Python 包（py3-none-any）在任何平台都照常。
+ */
+export function pipPlatformGap(resource, runtime = {}) {
+    const platform = platformOf(runtime);
+    if (platform === "win32") return null; // Windows 是回归基线，行为一行不改。
+    const matrix = Array.isArray(resource?.wheelMatrix) ? resource.wheelMatrix : [];
+    const legacy = resource?.wheels && typeof resource.wheels === "object" ? Object.values(resource.wheels) : [];
+    const entries = [...matrix, ...legacy.map((url) => ({ url }))].filter((entry) => entry?.url);
+    if (!entries.length) return null;
+    if (entries.some((entry) => wheelUsable(entry, platform) && !wheelIsCudaOnly(entry))) return null;
+    const usable = entries.filter((entry) => wheelUsable(entry, platform));
+    const windowsOnly = entries.filter((entry) => wheelPlatformTag(entry.url) === "windows");
+    // 细节用具体的平台段（win_amd64），比「windows」这种归类更能让用户对上号。
+    const details = [
+        ...new Set(entries.map((entry) => wheelPlatformDetail(entry.url) || wheelPlatformTag(entry.url)).filter((tag) => tag && tag !== "unknown")),
+    ];
+    if (windowsOnly.length && !usable.length) {
+        return {
+            kind: "platform",
+            reason: `只有 Windows 预编译轮（${details.join(" / ")}），当前平台 ${platform} 装不了`,
+            details,
+        };
+    }
+    if (!usable.length) {
+        return { kind: "platform", reason: `没有适配当前平台 ${platform} 的预编译轮`, details };
+    }
+    // 剩下的都是 CUDA 专属轮：即使平台标签对得上，MPS 上也没有可用实现。
+    return {
+        kind: "platform",
+        reason: `只有 CUDA 专属预编译轮（${details.join(" / ") || "cu"}），mac 的 MPS 上没有对应实现`,
+        details,
+    };
+}
+
+export function selectPipWheelForRuntime(resource, runtime, { platform = process.platform } = {}) {
     const matrix = Array.isArray(resource?.wheelMatrix) ? resource.wheelMatrix : [];
     if (!matrix.length) return null;
     for (const entry of matrix) {
@@ -462,6 +592,10 @@ export function selectPipWheelForRuntime(resource, runtime) {
         if (entry.python && !satisfiesVersion(runtime?.python, entry.python)) continue;
         if (entry.torch && !satisfiesVersion(runtime?.torch, entry.torch)) continue;
         if (entry.cuda && !cudaMatches(runtime?.cuda, entry.cuda)) continue;
+        // 平台过滤放在选轮里：CUDA 轮在 mac 上永远不该被选中，
+        // 哪怕它的 python/torch 都对得上。
+        if (!wheelUsable(entry, platform)) continue;
+        if (platform !== "win32" && wheelIsCudaOnly(entry)) continue;
         return {
             url: String(entry.url),
             size: Number(entry.size) || 0,
@@ -472,7 +606,23 @@ export function selectPipWheelForRuntime(resource, runtime) {
     return null;
 }
 
-export function createResourceManager({ config, setup, registry, logger, workflowVisibility = null, mainModels = null, hardware: hardwareOverride = null } = {}) {
+export function createResourceManager({
+    config,
+    setup,
+    registry,
+    logger,
+    workflowVisibility = null,
+    mainModels = null,
+    hardware: hardwareOverride = null,
+    // 连接模式与「允许国外源」由网关注入；未注入时按默认（非 remote、只用国内源）处理，
+    // 这样单独使用这个模块的调用方（含测试）行为不变。
+    connectionMode = () => "",
+    allowOverseas = () => false,
+    // 平台判定必须可注入：mac 上判平台缺口、Windows 上不判，这在上层是多平台 CI 的硬要求。
+    platform = () => process.platform,
+    // 节点装后 import 复验用的解释器：执行端自己的那个。空串表示解析不到。
+    nodePython = null,
+} = {}) {
     const indexPath = path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
     const lockPath = path.join(config.dataDir, "resource-lock.json");
@@ -498,8 +648,44 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         return resolveComfyPython(config, root);
     }
 
+    // 装后 import 复验要用执行端自己的解释器：它才是将要加载这个节点的那个 Python。
+    // 允许注入（测试与上层复用），否则按本机布局解析。
+    function executorPython(root = comfyRoot()) {
+        if (nodePython) {
+            const injected = typeof nodePython === "function" ? nodePython() : nodePython;
+            if (injected !== null && injected !== undefined) return String(injected);
+        }
+        return comfyPython(root);
+    }
+
     function comfyPythonForBake(root = comfyRoot()) {
         return resolveComfyPython(config, root, { probeProcess: true });
+    }
+
+    // 写入前的可写性预检。
+    //
+    // 为什么不能只靠后面 fsp.mkdir / rename 的报错：mac 上的 TCC 与只读挂载会让
+    // 写入在**很深的地方**才失败（.part 打开时 EACCES），用户看到的是
+    // 「permission denied + 一个临时文件路径」，既看不懂也不知道该改哪里。
+    // 这里先在目标目录真的写一个探针文件，把失败翻译成一句人话。
+    async function assertWritable(dir) {
+        const probe = path.join(dir, `.icw-write-probe-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+        try {
+            await fsp.mkdir(dir, { recursive: true });
+            await fsp.writeFile(probe, "1", "utf8");
+            await fsp.unlink(probe);
+        } catch (error) {
+            await fsp.unlink(probe).catch(() => {});
+            const hint =
+                error?.code === "EACCES" || error?.code === "EPERM"
+                    ? "目录不可写（只读挂载、权限不足，或系统隐私保护挡住了这个位置）。"
+                    : error?.code === "EROFS"
+                      ? "目录位于只读文件系统。"
+                      : "无法写入目标目录。";
+            const wrapped = new Error(`目标目录不可写：${dir}。${hint}`);
+            wrapped.hint = `请确认这个目录的权限，或在设置里把它换成一个可写的模型目录。原始错误：${error?.code || ""} ${error?.message || ""}`.trim();
+            throw wrapped;
+        }
     }
 
     function canWrite(dir) {
@@ -511,8 +697,39 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
     }
 
+    function desktopContext() {
+        // Desktop 的配置只读：我们不写、不改、不迁移它的 settings.json 与 instance-model-paths。
+        const appSupportDir = desktopAppSupportDir();
+        if (!appSupportDir) return null;
+        const settingsFile = path.join(appSupportDir, "settings.json");
+        return {
+            appSupportDir,
+            desktopSettingsFile: settingsFile,
+            desktopSettings: readDesktopSettings(settingsFile),
+        };
+    }
+
+    function modelRootPlan(dir, root = comfyRoot()) {
+        return resolveModelRootPlan({
+            dir,
+            mode: connectionMode?.() || "",
+            explicitRoots: manualRootsFor(dir),
+            folderPaths: setup?.folderPaths?.() || {},
+            comfyRoot: root,
+            comfyDir: config.comfyDir,
+            ...(desktopContext() || {}),
+        });
+    }
+
     function modelRoots(dir, root = comfyRoot()) {
-        return collectModelRoots({ dir, folderPaths: setup?.folderPaths?.() || {}, comfyDir: config.comfyDir, comfyRoot: root });
+        return collectModelRoots({
+            dir,
+            folderPaths: setup?.folderPaths?.() || {},
+            comfyDir: config.comfyDir,
+            comfyRoot: root,
+            explicitRoots: manualRootsFor(dir),
+            desktop: desktopContext(),
+        });
     }
 
     function manualRootsFor(dir) {
@@ -1187,13 +1404,18 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             if (!root) return true;
             return !resourceMatch(dependency, root).present;
         }) : [];
-        const status = isBake
-            ? (exists ? "present" : missingRequires.length ? "blocked" : "missing")
-            : isNode
-              ? exists ? "present" : "missing"
-              : exists
-                ? "present"
-                : "missing";
+        // 平台缺口优先于「缺资源」：装了也跑不了的东西不该出现在待装清单里，
+        // 也不该被算进 missing 让用户以为重试有救。
+        const gap = isPip && !exists ? pipPlatformGap(resource, { platform: platform() }) : null;
+        const status = gap
+            ? "platform-gap"
+            : isBake
+              ? (exists ? "present" : missingRequires.length ? "blocked" : "missing")
+              : isNode
+                ? exists ? "present" : "missing"
+                : exists
+                  ? "present"
+                  : "missing";
         const installed = lock.installed?.[resource.id] || null;
         return {
             id: resource.id,
@@ -1205,14 +1427,25 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             license: resource.license || "",
             note: resource.note || "",
             sources: (() => {
-                const sources = normalizeSources(resource);
-                return resource.bundleDir ? [{ kind: "bundled-dir", path: resource.bundleDir, label: "内置目录" }, ...sources] : sources;
+                // 列全，但把「会/不会被真正请求」标出来：用户看到清单与开关的关系才解释得通。
+                const sources = normalizeSources(resource).map((source) => ({
+                    ...source,
+                    overseas: source.url ? classifyHost(source.url) === "overseas" : false,
+                }));
+                return resource.bundleDir ? [{ kind: "bundled-dir", path: resource.bundleDir, label: "内置目录", overseas: false }, ...sources] : sources;
             })(),
+            // 一个可下载的候选都没有时，原因要么是没配源、要么是只剩国外源被挡掉了。
+            sourcesAvailable: downloadableSources(resource, allowOverseas?.()).length,
+            overseasBlocked:
+                !downloadableSources(resource, allowOverseas?.()).length &&
+                normalizeSources(resource).some((source) => source.url && classifyHost(source.url) === "overseas"),
             requires: resource.requires || [],
             builder: resource.builder || null,
             downloadable: resource.downloadable !== false && !isRetiredResourceId(resource.id),
             status,
             present: status === "present",
+            // 平台缺口与资源缺口在接口上分开：前者装不上，后者装得上。
+            platformGap: gap ? { kind: gap.kind, reason: gap.reason, details: gap.details || [] } : undefined,
             registered,
             exists,
             matchedFile: match.rel || "",
@@ -1378,6 +1611,12 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                     reasons.push(`资源索引缺少 ${id}`);
                     continue;
                 }
+                if (isPlatformGap(item)) {
+                    // 平台缺口如实说成「这台机器装不了」，不能混进「缺资源」。
+                    missingResources.push({ id, label: item.label, platformGap: item.platformGap });
+                    reasons.push(`${item.label}：${item.platformGap?.reason || "当前平台不可用"}`);
+                    continue;
+                }
                 if (item.status !== "present") {
                     missingResources.push({ id, label: item.label });
                     reasons.push(item.pipReason || `缺少 ${item.label}`);
@@ -1400,6 +1639,16 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             };
         }
         return { packId: "prompt-local", comfyReachable: reachable, engines };
+    }
+
+    // 「还差东西」与「装了也没用」是两件事。平台缺口不进待装清单、不算进
+    // missing 计数、也不进 installIds——否则用户会一直点一个注定失败的按钮。
+    function needsInstall(item) {
+        return Boolean(item) && item.status !== "present" && item.status !== "platform-gap";
+    }
+
+    function isPlatformGap(item) {
+        return Boolean(item) && item.status === "platform-gap";
     }
 
     function status() {
@@ -1437,21 +1686,21 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             const optionalIds = new Set(optionalResourceIds);
             const requiredItems = items.filter((item) => !optionalIds.has(item.id));
             const optionalItems = items.filter((item) => optionalIds.has(item.id));
-            const requiredMissing = requiredItems.filter((item) => item.status !== "present");
-            const optionalMissing = optionalItems.filter((item) => item.status !== "present");
+            const requiredMissing = requiredItems.filter(needsInstall);
+            const optionalMissing = optionalItems.filter(needsInstall);
             const workflowDependencies = Object.entries(pack.workflowDependencies || {})
                 // 退休资源按实际依赖识别：VDN Stage 和角色替换 LoRA 都不再作为安装入口。
                 .filter(([, dependencyIds]) => !(dependencyIds || []).some(isRetiredResourceId))
                 .map(([workflowId, dependencyIds]) => {
                 const dependencyItems = dependencyIds.map((id) => byId.get(id)).filter(Boolean);
-                const missingItems = dependencyItems.filter((item) => item.status !== "present");
+                const missingItems = dependencyItems.filter(needsInstall);
                 const installIds = new Set();
                 for (const item of missingItems) {
                     installIds.add(item.id);
                     if (item.type === "bake") {
                         for (const requiredId of item.requires || []) {
                             const required = byId.get(requiredId);
-                            if (required && required.status !== "present") installIds.add(requiredId);
+                            if (needsInstall(required)) installIds.add(requiredId);
                         }
                     }
                 }
@@ -1470,13 +1719,13 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                     resources: dependencyItems,
                     missing: missingItems.length,
                     missingSize: missingItems.reduce((sum, item) => sum + (item.size || 0), 0),
-                    installIds: [...installIds].filter((id) => byId.get(id)?.status !== "present"),
+                    installIds: [...installIds].filter((id) => needsInstall(byId.get(id))),
                 };
             });
             const workflowMissingMap = new Map();
             for (const workflow of workflowDependencies) {
                 for (const item of workflow.resources) {
-                    if (item.status !== "present") workflowMissingMap.set(item.id, item);
+                    if (needsInstall(item)) workflowMissingMap.set(item.id, item);
                 }
             }
             const workflowMissing = workflowMissingMap;
@@ -1616,7 +1865,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                 const variant = pack.variants.find((item) => item.id === pack.recommendedVariant);
                 if (!variant) continue;
                 const requiredItems = variant.requiredIds.map((id) => byId.get(id)).filter(Boolean);
-                const requiredMissing = requiredItems.filter((item) => item.status !== "present");
+                const requiredMissing = requiredItems.filter(needsInstall);
                 pack.requiredItems = requiredItems;
                 pack.requiredIds = requiredItems.map((item) => item.id);
                 pack.total = requiredItems.length;
@@ -1641,11 +1890,11 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             for (const item of pack.resources || []) workflowResourceIds.add(item.id);
         }
         const workflowResources = resources.filter((item) => workflowResourceIds.has(item.id));
-        const workflowMissing = workflowResources.filter((item) => item.status !== "present");
+        const workflowMissing = workflowResources.filter(needsInstall);
         const recommendedPacks = packs.filter((pack) => pack.recommended);
         const recommendedIds = new Set(recommendedPacks.flatMap((pack) => pack.requiredIds || pack.resourceIds));
         const recommendedResources = resources.filter((resource) => recommendedIds.has(resource.id));
-        const recommendedMissing = recommendedResources.filter((resource) => resource.status !== "present");
+        const recommendedMissing = recommendedResources.filter(needsInstall);
         return {
             ok: true,
             loadedAt,
@@ -1723,6 +1972,10 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             path: item.path || "",
             restartRequired: Boolean(item.restartRequired),
             skipped: item.skipped,
+            // 节点装了以后到底能不能加载，是用户最需要知道的那一句。
+            importChecked: Boolean(item.importChecked),
+            message: item.message || "",
+            platformGap: item.platformGap || undefined,
         }));
         const known = items.filter((item) => item.size > 0 && item.status !== "skipped");
         const totalBytes = known.reduce((sum, item) => sum + item.size, 0);
@@ -1735,6 +1988,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             createdAt: job.createdAt,
             updatedAt: job.updatedAt,
             items,
+            platformGaps: job.platformGaps || [],
             completed: finished,
             total: items.length,
             progress: totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : items.length ? Math.round((finished / items.length) * 100) : 100,
@@ -1986,9 +2240,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const repaired = await repairUnderscoredTarget(resource, root, target, jobItem, signal);
         if (repaired) return;
         const part = `${target}.part`;
-        await fsp.mkdir(path.dirname(target), { recursive: true });
-        const sources = normalizeSources(resource);
-        if (!sources.length) throw new Error("没有配置下载源");
+        // 先确认能写，再谈下载：不要在拉了几百 MB 之后才在 .part 打开时炸。
+        await assertWritable(path.dirname(target));
+        const sources = installSources(resource, allowOverseas?.());
         if (resource.size) {
             const free = await fsp.statfs(path.dirname(target)).catch(() => null);
             if (free && free.bavail * free.bsize < resource.size * 1.05) {
@@ -2113,6 +2367,107 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
     }
 
+    /**
+     * 用**执行端自己的解释器**把刚装好的节点真的 import 一遍。
+     *
+     * 「装上了」不等于「加载得动」：节点里写了 CUDA 专属 import、或者依赖没装，
+     * 都要到下一次 ComfyUI 启动才炸，那时用户已经以为装好了。所以装完就验。
+     *
+     * 返回 { checked, ok, reason }。`checked: false` 表示没有可用的解释器，
+     * 那不是通过——调用方必须如实告诉用户「无法复验」，而不是假装成功。
+     */
+    async function importCheckNode(target, python) {
+        if (!python) return { checked: false, ok: false, reason: "没有可用的解释器，无法复验节点能否加载" };
+        // 与 ComfyUI 加载自定义节点的方式保持一致：把节点目录加进 sys.path，
+        // 以包的形式导入它（__init__.py 就是入口）。
+        const script = [
+            "import importlib.util, os, sys, traceback",
+            "target = sys.argv[1]",
+            "name = os.path.basename(target.rstrip(os.sep))",
+            "try:",
+            "    spec = importlib.util.spec_from_file_location(name, os.path.join(target, '__init__.py'))",
+            "    module = importlib.util.module_from_spec(spec)",
+            "    sys.modules[name] = module",
+            "    spec.loader.exec_module(module)",
+            "except Exception as exc:",
+            "    traceback.print_exc()",
+            "    sys.stderr.write('IMPORT_FAILED: %s\\n' % exc)",
+            "    sys.exit(3)",
+            "sys.exit(0)",
+        ].join("\n");
+        return await new Promise((resolve) => {
+            const child = spawn(python, ["-c", script, target], {
+                cwd: path.dirname(target),
+                env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+            });
+            let output = "";
+            const collect = (data) => {
+                output += String(data);
+                if (output.length > 8000) output = output.slice(-8000);
+            };
+            child.stdout.on("data", collect);
+            child.stderr.on("data", collect);
+            const finish = (code, error) => {
+                if (error) {
+                    resolve({ checked: true, ok: false, reason: `无法运行解释器：${error.message}` });
+                    return;
+                }
+                if (code === 0) {
+                    resolve({ checked: true, ok: true, reason: "" });
+                    return;
+                }
+                const line = output.split(/\r?\n/).reverse().find((entry) => entry.includes("IMPORT_FAILED:")) || "";
+                const detail = line ? line.replace(/^.*IMPORT_FAILED:\s*/, "") : truncate(output.trim(), 400);
+                resolve({ checked: true, ok: false, reason: detail || `节点导入失败（exit ${code}）` });
+            };
+            child.on("error", (error) => finish(null, error));
+            child.on("exit", (code) => finish(code, null));
+        });
+    }
+
+    // 平台缺口：节点在这台机器上装得上但加载不了（CUDA 专属依赖、平台不支持等）。
+    // 回滚已经发生，这里只负责把结论如实带给用户。
+    function platformGapError(message, hint) {
+        const error = new Error(message);
+        if (hint) error.hint = hint;
+        error.platformGap = { kind: "platform", reason: message };
+        return error;
+    }
+
+    // 安装完成前的最后一道关：它能被加载吗？
+    //
+    // 只有非 Windows 平台跑这一步——Windows 是回归基线，它的行为一行不改
+    // （那边历史上就没有这道检查，加载失败由 ComfyUI 启动时报出来）。
+    async function verifyInstalledNode({ target, python, jobItem }) {
+        if (platform() === "win32") {
+            jobItem.importChecked = false;
+            return { ok: true, checked: false };
+        }
+        jobItem.status = "verifying";
+        jobItem.message = "正在复验节点能否加载…";
+        updateJob(jobItem.job);
+        const check = await importCheckNode(target, python);
+        jobItem.importChecked = check.checked && check.ok;
+        if (!check.checked) {
+            // 没有解释器就说没有：不假装通过，也不因此回滚一个可能完全正常的节点。
+            jobItem.hint = `${check.reason}；节点已落盘，重启 ComfyUI 后以其加载日志为准。`;
+            return { ok: true, checked: false };
+        }
+        if (check.ok) return { ok: true, checked: true };
+        // 回滚：目标目录整体删掉，不留半成品。
+        await fsp.rm(target, { recursive: true, force: true }).catch(() => {});
+        const label = jobItem.label || jobItem.id;
+        return {
+            ok: false,
+            checked: true,
+            error: platformGapError(
+                `${label} 装上了但加载不了，已回滚：${check.reason}`,
+                `这类节点依赖当前平台没有的东西（常见是 CUDA 算子或 Windows 专用扩展）。` +
+                    `可以换一个在 ${platform()} 上可用的工作流变体，或者到支持该平台的执行端上安装。`,
+            ),
+        };
+    }
+
     async function installNode(resource, jobItem, signal) {
         const root = comfyRoot();
         if (!root) throw new Error("未找到 ComfyUI 安装目录");
@@ -2122,12 +2477,16 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             jobItem.skipped = true;
             return;
         }
-        const sources = normalizeSources(resource);
+        const sources = downloadableSources(resource, allowOverseas?.());
         const bundleDir = resource.bundleDir ? path.resolve(config.rootDir, String(resource.bundleDir)) : "";
         if (bundleDir && !bundleDir.startsWith(`${path.resolve(config.rootDir)}${path.sep}`)) {
             throw new Error(`节点内置目录越界：${resource.bundleDir}`);
         }
-        if (!sources.length && !(bundleDir && isDir(bundleDir))) throw new Error("没有配置节点下载源");
+        // 随包目录是本地来源，不受国外源开关影响；一条网络源都没有时它仍然能把节点装上。
+        if (!sources.length && !(bundleDir && isDir(bundleDir))) {
+            installSources(resource, allowOverseas?.(), { kind: "节点下载源" });
+            throw new Error("没有配置节点下载源");
+        }
         // 每次任务独占 archive/extract，取消后的旧任务不会与新任务共享临时文件。
         const installRoot = newInstallRoot(root, resource.id);
         const temp = path.join(installRoot, "payload");
@@ -2149,6 +2508,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                     await fsp.mkdir(path.dirname(target), { recursive: true });
                     throwIfCanceled(signal);
                     if (!isDir(target)) await fsp.rename(sourceDir, target);
+                    // mac 额外做一次 import 复验；失败必须回滚，不能留一个加载不了的插件。
+                    const copyCheck = await verifyInstalledNode({ target, python: executorPython(), jobItem });
+                    if (!copyCheck.ok) throw copyCheck.error;
                     lock.installed = lock.installed || {};
                     lock.installed[resource.id] = { version: index?.version || "", target: resource.target, size: resource.size || 0, installedAt: nowIso() };
                     lock.updatedAt = nowIso();
@@ -2201,6 +2563,8 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                         if (movedBackup) await fsp.rename(backup, target).catch(() => {});
                         throw error;
                     }
+                    const importCheck = await verifyInstalledNode({ target, python: executorPython(), jobItem });
+                    if (!importCheck.ok) throw importCheck.error;
                     lock.installed = lock.installed || {};
                     lock.installed[resource.id] = { version: index?.version || "", target: resource.target, size: resource.size || 0, installedAt: nowIso() };
                     lock.updatedAt = nowIso();
@@ -2250,8 +2614,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const archive = path.join(installRoot, "payload.zip");
         const extract = path.join(installRoot, "extract");
         await fsp.mkdir(installRoot, { recursive: true });
-        const sources = normalizeSources(resource);
-        if (!sources.length) throw new Error("没有配置下载源");
+        const sources = installSources(resource, allowOverseas?.());
         let lastError = null;
         for (const source of sources) {
             try {
@@ -2665,6 +3028,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             } catch (error) {
                 item.status = "error";
                 item.error = truncate(error.message || String(error), 500);
+                if (error.hint) item.hint = error.hint;
+                // 平台缺口与「下载失败」是两件事：前者装不上，后者可以重试。
+                if (error.platformGap) item.platformGap = error.platformGap;
                 logger?.warn?.(`节点安装失败 ${item.id}: ${item.error}`);
             } finally {
                 job.controllers.delete(item.id);
@@ -2766,9 +3132,19 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const selected = selectResources({ ids, packs });
         const root = comfyRoot();
         const missing = [];
+        const skippedGaps = [];
         for (const resource of selected) {
             const statusItem = resourceStatus(resource, root);
             if (statusItem.status === "present") continue;
+            // 平台缺口不进安装清单：装了也跑不了，把它排进队列只会让用户等一次注定失败。
+            if (statusItem.status === "platform-gap") {
+                skippedGaps.push({
+                    id: resource.id,
+                    label: resource.label || resource.id,
+                    reason: statusItem.platformGap?.reason || "当前平台不可用",
+                });
+                continue;
+            }
             // 索引可能来自旧远端或旧缓存：下载禁令按资源 ID 判定，不能依赖 downloadable 字段。
             if (isRetiredResourceId(resource.id) || resource.downloadable === false) {
                 throw new Error(`${resource.label || resource.id} 已停止提供新下载；已有文件可继续使用。`);
@@ -2797,11 +3173,13 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             })),
             controllers: new Map(),
             error: "",
+            // 被平台缺口挡在外面的条目：明确列出来，别让「已齐全」听起来像都装好了。
+            platformGaps: skippedGaps,
         };
         updateJob(job);
         if (!missing.length) {
             job.status = "done";
-            job.message = "资源已齐全";
+            job.message = skippedGaps.length ? `没有可安装的资源（${skippedGaps.length} 项当前平台不可用）` : "资源已齐全";
             updateJob(job);
             return jobSnapshot(job);
         }
