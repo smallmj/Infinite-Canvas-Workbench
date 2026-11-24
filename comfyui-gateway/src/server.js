@@ -14,7 +14,7 @@ import { createAssistantManager } from "./assistant.js";
 import { attachAssistantProxy, withAssistantProxyUrl } from "./assistant-proxy.js"; /* rp1105e */
 import { createComfyBridge } from "./comfy-bridge.js";
 import { createComfyClient } from "./comfy-client.js";
-import { CONNECTION_MODES, createConnectionStore, probeOwnership, remoteWriteRefusal, requiredLayerFor, resolveCapabilities } from "./comfy-connection.js";
+import { createConnectionStore, probeOwnership, remoteWriteRefusal, requiredLayerFor, resolveCapabilities } from "./comfy-connection.js";
 import { createLogger, loadConfig } from "./config.js";
 import { describeAutoDirectories, detectComfyLayout, directoryLoadReport, manualCustomNodeRoots, normalizeDirectorySettings, saveDirectorySettings, scanDirectories, validateDirectorySettings, writeManagedExtraPaths } from "./directories.js";
 import { pickFolder } from "./folder-picker.js";

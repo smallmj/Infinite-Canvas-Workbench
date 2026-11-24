@@ -31,13 +31,11 @@ export function normalizeConnection(input = {}, fallback = {}) {
 export function createConnectionStore({ dataDir, defaults = {}, logger } = {}) {
     const file = path.join(dataDir, FILE_NAME);
     let current = normalizeConnection(defaults);
-    let explicitMode = Boolean(defaults.mode);
 
     async function load() {
         try {
             const raw = JSON.parse((await fsp.readFile(file, "utf8")).replace(/^\uFEFF/, ""));
             current = normalizeConnection(raw, defaults);
-            explicitMode = CONNECTION_MODES.includes(String(raw?.mode || "").trim().toLowerCase());
         } catch (error) {
             if (error?.code !== "ENOENT") logger?.warn?.(`读取连接配置失败：${error.message}`);
         }
@@ -55,11 +53,6 @@ export function createConnectionStore({ dataDir, defaults = {}, logger } = {}) {
         return { ...current };
     }
 
-    // 用户是否显式选定过模式：没选过时才允许按所有权推断默认值。
-    function hasExplicitMode() {
-        return explicitMode;
-    }
-
     async function set(patch = {}) {
         const next = normalizeConnection({ ...current, ...patch }, current);
         if (!CONNECTION_MODES.includes(next.mode)) {
@@ -69,12 +62,11 @@ export function createConnectionStore({ dataDir, defaults = {}, logger } = {}) {
             throw error;
         }
         current = next;
-        explicitMode = true;
         await persist();
         return { ...current };
     }
 
-    return { file, load, get, set, hasExplicitMode };
+    return { file, load, get, set };
 }
 
 // 启动器事实：它是否持有该执行端的子进程。这是「所有权」的唯一可解释来源，
