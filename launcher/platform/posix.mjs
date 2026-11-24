@@ -7,7 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { collectDescendants, killTargetFor, parseLsofPids } from "./common.mjs";
+import { collectDescendants, killTargetFor, parseLsofPids, parseVmStatMemory } from "./common.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -176,6 +176,17 @@ export function totalMemoryBytes() {
   if (result.status !== 0) return 0;
   const value = Number(String(result.stdout || "").trim());
   return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * 已用 / 可用内存，Activity Monitor 口径（active + wired + compressed）。
+ * 读不到就返回 null，让上层决定怎么降级 —— 不编数字。
+ */
+export function memoryUsage(totalBytes) {
+  const total = Number(totalBytes) > 0 ? Number(totalBytes) : totalMemoryBytes();
+  const result = spawnSync("vm_stat", [], { encoding: "utf8", timeout: 3000 });
+  if (result.status !== 0) return null;
+  return parseVmStatMemory(result.stdout, total);
 }
 
 /** 机器型号与芯片名，用于面板上说明「这是什么机器」。读不到就返回空串。 */

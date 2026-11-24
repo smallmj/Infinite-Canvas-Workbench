@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 
 
@@ -114,23 +114,56 @@ export function mergeGpuSnapshot(previous, next) {
 async function macHardware() {
   try {
     const platform = await import("../../launcher/platform/index.mjs");
-    return { totalMemoryBytes: platform.totalMemoryBytes(), machineInfo: platform.machineInfo() };
+    return { totalBytes: platform.totalMemoryBytes(), info: platform.machineInfo() };
   } catch {
-    return { totalMemoryBytes: () => 0, machineInfo: () => ({ model: "", chip: "" }) };
+    return { totalBytes: 0, info: { model: "", chip: "" } };
   }
 }
 
-// mac 的统一内存读数：hw.memsize 与 node 的 os 口径不同（后者受可用上限影响），
-// 所以总量优先用 hw.memsize，已用沿用 node 的差值。
-function macMemoryBytes(totalBytesFromSysctl) {
-  const ram = readRam();
-  const totalBytes = totalBytesFromSysctl > 0 ? totalBytesFromSysctl : ram.totalBytes;
-  return { ...ram, totalBytes, usedBytes: Math.max(0, totalBytes - ram.freeBytes) };
+const MAC_PAGE_EXEC = "/usr/bin/vm_stat";
+
+/**
+ * 解析 `vm_stat` 的读数为「已用/总量」。
+ *
+ * 不能用 os.freemem() 反推：macOS 把 inactive / speculative 这些**可回收**页
+ * 也算在 free 之外，相减会得到「24GB 机器已用 23.9GB」这种假读数。
+ * 这里跟 Activity Monitor 同一口径：已用 = active + wired + compressed。
+ *
+ * 解析不出来就返回 null —— 面板宁可显示「读取中」，也不要一个编出来的数字。
+ */
+export function parseMacMemory(stdout, totalBytes) {
+  const total = Number(totalBytes);
+  if (!stdout || !Number.isFinite(total) || total <= 0) return null;
+  const text = String(stdout);
+  const pageSizeMatch = text.match(/page size of (\d+) bytes/i);
+  const read = (label) => {
+    const match = text.match(new RegExp(`^${label}:\\s+(\\d+)\\.`, "m"));
+    return match ? Number(match[1]) : null;
+  };
+  const active = read("Pages active");
+  const wired = read("Pages wired down");
+  const compressed = read("Pages occupied by compressor");
+  if (!pageSizeMatch || active === null || wired === null || compressed === null) return null;
+  const pageSize = Number(pageSizeMatch[1]);
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+  const usedBytes = Math.min(total, (active + wired + compressed) * pageSize);
+  return { totalBytes: total, usedBytes, freeBytes: Math.max(0, total - usedBytes) };
 }
 
-function readUnifiedStats({ totalMemoryBytes, machineInfo }) {
-  const ram = macMemoryBytes(totalMemoryBytes());
-  const { chip } = machineInfo();
+function readMacMemory(totalBytes) {
+  const result = spawnSync(MAC_PAGE_EXEC, [], { encoding: "utf8", timeout: 3000 });
+  if (result.status === 0) {
+    const parsed = parseMacMemory(result.stdout, totalBytes);
+    if (parsed) return parsed;
+  }
+  // 读不到就退回 node 的口径，但至少总量是对的；不编造已用量。
+  return { totalBytes, usedBytes: 0, freeBytes: totalBytes };
+}
+
+export function unifiedStatsFromHardware({ totalBytes, info } = {}) {
+  const sysctlTotal = Number(totalBytes) > 0 ? Number(totalBytes) : os.totalmem();
+  const ram = readMacMemory(sysctlTotal);
+  const { chip } = info || {};
   const gpu = unifiedMemoryGpu({ totalBytes: ram.totalBytes, usedBytes: ram.usedBytes, chip });
   // 拿得到统一内存就不算错误：gpuError 保持 null，前端不会显示「显存信息不可用」。
   return { gpu, gpuError: gpu.length ? null : "无法读取统一内存容量", gpuStale: false, ram };
@@ -143,7 +176,7 @@ export async function readSystemStats({ cacheMs = 1500 } = {}) {
   pending = (async () => {
     try {
       if (isAppleSilicon()) {
-        const stats = readUnifiedStats(await macHardware());
+        const stats = unifiedStatsFromHardware(await macHardware());
         cached = { at: new Date().toISOString(), ...stats, unifiedMemory: true };
         cachedAt = Date.now();
         return cached;

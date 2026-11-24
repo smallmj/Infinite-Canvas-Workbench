@@ -57,3 +57,117 @@ test("descendants are collected breadth-first without loops", () => {
   assert.deepEqual(collectDescendants(1, () => ["1", "2"]).sort(), ["2"]);
   assert.deepEqual(collectDescendants(100, () => []), []);
 });
+
+// 这是行为级用例：真的 spawn 一个 detached 子进程，让它再 spawn 一个孙进程，
+// 然后断言 terminateTree 把整组带走，而不是只杀父进程留一个孤儿。
+// Windows 没有进程组信号，跳过（那边由 taskkill /T 负责，另有用例覆盖解析部分）。
+const posixOnly = process.platform === "win32" ? "Windows 用 taskkill /T 结束树，本用例只覆盖 POSIX 进程组" : false;
+
+test("terminating a detached child takes its grandchild with it", { skip: posixOnly }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { terminateTree } = await import("../platform/posix.mjs");
+  const fsp = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "killtree-"));
+  const grandchildPidFile = path.join(dir, "grandchild.pid");
+  // 父进程 spawn 一个长跑孙进程并把它的 pid 写盘，自己也在 sleep。
+  const parentScript = `
+    const { spawn } = require("node:child_process");
+    const fs = require("node:fs");
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid));
+    setTimeout(() => {}, 600000);
+  `;
+  const parent = spawn(process.execPath, ["-e", parentScript], { detached: true, stdio: "ignore" });
+  parent.unref();
+
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let grandchildPid = 0;
+  try {
+    for (let i = 0; i < 100 && !grandchildPid; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      try {
+        grandchildPid = Number((await fsp.readFile(grandchildPidFile, "utf8")).trim()) || 0;
+      } catch {
+        /* 还没写出来 */
+      }
+    }
+    assert.ok(grandchildPid > 0, "孙进程应当已经起来");
+    assert.ok(alive(grandchildPid), "孙进程起来时应当是活的");
+
+    const result = await terminateTree(parent.pid, { groupLeader: true, graceMs: 4000, logger: () => {} });
+    assert.equal(result.ok, true);
+
+    // 宽限后再确认：父与孙都不在了。
+    for (let i = 0; i < 40; i += 1) {
+      if (!alive(grandchildPid) && !alive(parent.pid)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(alive(parent.pid), false, "父进程应当已被结束");
+    assert.equal(alive(grandchildPid), false, "孙进程不能变成孤儿");
+  } finally {
+    // 用例失败也不要留垃圾进程。
+    for (const pid of [grandchildPid, parent.pid]) {
+      if (pid && alive(pid)) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          /* 已经不是组长了 */
+        }
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* 已经没了 */
+        }
+      }
+    }
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a foreign process is not killed when it is not a group we created", { skip: posixOnly }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { terminateTree } = await import("../platform/posix.mjs");
+
+  // 一个**不是** detached 的子进程：它和测试进程同一个进程组。
+  // 按组杀会打到我们自己，所以必须只杀单进程 —— 这条用例就是防这个事故。
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" });
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    assert.ok(alive(child.pid));
+    const result = await terminateTree(child.pid, { groupLeader: false, graceMs: 3000, logger: () => {} });
+    assert.equal(result.ok, true);
+    for (let i = 0; i < 40; i += 1) {
+      if (!alive(child.pid)) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(alive(child.pid), false, "目标子进程应当被结束");
+    // 关键断言：我们自己还活着（没有被 -pid 打到本组）。
+    assert.ok(alive(process.pid), "绝不能把测试进程自己一起杀了");
+  } finally {
+    if (alive(child.pid)) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {
+        /* 已经没了 */
+      }
+    }
+  }
+});

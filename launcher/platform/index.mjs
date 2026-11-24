@@ -19,6 +19,7 @@ export const {
   openBrowser,
   extractArchive,
   totalMemoryBytes,
+  memoryUsage,
   machineInfo,
   mainPyCandidates,
   pythonCandidates,

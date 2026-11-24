@@ -112,6 +112,11 @@ export function machineInfo() {
   return { model: "", chip: "" };
 }
 
+/** Windows 没有统一内存口径；由上层用 os.totalmem/freemem，这里不重复实现。 */
+export function memoryUsage() {
+  return null;
+}
+
 /* ------------------------------------------------------- ComfyUI 安装布局 */
 
 export function mainPyCandidates(dir) {

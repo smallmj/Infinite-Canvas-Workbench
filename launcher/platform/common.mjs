@@ -75,3 +75,31 @@ export function collectDescendants(rootPid, childrenOf) {
   }
   return found;
 }
+
+/**
+ * 解析 `vm_stat` 的读数为「已用 / 总量」。
+ *
+ * 不能用 os.freemem() 反推：macOS 把 inactive / speculative 这些**可回收**页
+ * 也算在 free 之外，相减会得到「24GB 机器已用 23.9GB」这种假读数。
+ * 这里跟 Activity Monitor 同一口径：已用 = active + wired + compressed。
+ *
+ * 解析不出来就返回 null —— 面板宁可显示「读取中」，也不要一个编出来的数字。
+ */
+export function parseVmStatMemory(stdout, totalBytes) {
+  const total = Number(totalBytes);
+  if (!stdout || !Number.isFinite(total) || total <= 0) return null;
+  const text = String(stdout);
+  const pageSizeMatch = text.match(/page size of (\d+) bytes/i);
+  const read = (label) => {
+    const match = text.match(new RegExp(`^${label}:\\s+(\\d+)\\.`, "m"));
+    return match ? Number(match[1]) : null;
+  };
+  const active = read("Pages active");
+  const wired = read("Pages wired down");
+  const compressed = read("Pages occupied by compressor");
+  if (!pageSizeMatch || active === null || wired === null || compressed === null) return null;
+  const pageSize = Number(pageSizeMatch[1]);
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+  const usedBytes = Math.min(total, (active + wired + compressed) * pageSize);
+  return { totalBytes: total, usedBytes, freeBytes: Math.max(0, total - usedBytes) };
+}

@@ -34,6 +34,7 @@ import {
   listenerPids as platformListenerPids,
   mainPyCandidates,
   machineInfo,
+  memoryUsage,
   openBrowser as platformOpenBrowser,
   pythonCandidates as platformPythonCandidates,
   scriptCandidates as platformScriptCandidates,
@@ -557,9 +558,21 @@ function findComfyInstall(cfg) {
   return null;
 }
 
-async function pickFreePort(ports) {
+/**
+ * 找一个能用的执行端端口。
+ * 以前只看「有没有 ComfyUI 响应」，可端口被别的程序占着时同样没响应，
+ * 于是启动器会去用这个端口，ComfyUI 起不来，而占用者一直被蒙在鼓里。
+ * 现在先问平台层「谁在监听」：被占就跳过并说明，绝不尝试结束占用者。
+ */
+export async function pickFreePort(ports, { listeners = listenerPids, logger = log } = {}) {
   for (const port of ports) {
-    if (!(await probeComfy(`http://127.0.0.1:${port}`, 300))) return port;
+    if (await probeComfy(`http://127.0.0.1:${port}`, 300)) continue;
+    const occupied = listeners(port);
+    if (occupied.length) {
+      logger(`端口 ${port} 被其他程序占用（PID ${occupied.join(", ")}），跳过；不会结束它`, "WARN");
+      continue;
+    }
+    return port;
   }
   return COMFY_PORT_FIRST;
 }
@@ -1363,6 +1376,13 @@ export async function comfyListenerPidsForKill(targetUrl, { probe = probeComfy, 
   return after;
 }
 
+// mac 的已用内存：Activity Monitor 口径（active + wired + compressed）。
+// os.freemem() 会把可回收的 inactive/speculative 页算成「不可用」，
+// 反推出来是「24GB 机器已用 23.9GB」这种假读数。
+function macMemoryUsage() {
+  return memoryUsage(totalMemoryBytes());
+}
+
 function readSystemStats() {
   let gpu = [];
   let gpuError = null;
@@ -1395,10 +1415,12 @@ function readSystemStats() {
   } else {
     // mac 上根本没有 nvidia-smi。用它当错误只会得到一句永远为真的「显存信息不可用」。
     // 统一内存折算成同一批字段（memoryUsedMb / memoryTotalMb），前端不用改。
+    // 已用量走 macMemoryUsage()（Activity Monitor 口径），不是 os.freemem() 反推。
     const sysctlTotal = totalMemoryBytes();
     const totalBytes = sysctlTotal > 0 ? sysctlTotal : os.totalmem();
-    const freeBytes = os.freemem();
-    const usedBytes = Math.max(0, totalBytes - freeBytes);
+    const usage = macMemoryUsage();
+    const usedBytes = usage ? usage.usedBytes : 0;
+    const freeBytes = usage ? usage.freeBytes : totalBytes;
     const { chip } = machineInfo();
     if (totalBytes > 0) {
       gpu = [
@@ -1414,13 +1436,15 @@ function readSystemStats() {
     }
   }
   const totalBytes = process.platform === "win32" ? os.totalmem() : totalMemoryBytes() || os.totalmem();
-  const freeBytes = os.freemem();
+  const macUsage = process.platform === "win32" ? null : macMemoryUsage();
+  const freeBytes = macUsage ? macUsage.freeBytes : os.freemem();
+  const usedBytes = macUsage ? macUsage.usedBytes : Math.max(0, totalBytes - os.freemem());
   return {
     at: new Date().toISOString(),
     gpu,
     gpuError,
     unifiedMemory: process.platform !== "win32",
-    ram: { totalBytes, freeBytes, usedBytes: Math.max(0, totalBytes - freeBytes) },
+    ram: { totalBytes, freeBytes, usedBytes },
   };
 }
 

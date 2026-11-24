@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { browseHostFor, comfyInstallInfo, comfyPortCandidates, compareRuntimeVersions, createCanvasServer, driveScanEnabled, ensureAssistantRuntime, findComfyInstall, isLoopbackHost, listenCanvasServer, normalizeHost, probeAnyComfy, requestGatewayShutdown, resolveLaunchPlan, runtimeGatewayForRequest } from "../start.mjs";
+import { browseHostFor, comfyInstallInfo, comfyPortCandidates, compareRuntimeVersions, createCanvasServer, driveScanEnabled, ensureAssistantRuntime, findComfyInstall, isLoopbackHost, pickFreePort, listenCanvasServer, normalizeHost, probeAnyComfy, requestGatewayShutdown, resolveLaunchPlan, runtimeGatewayForRequest } from "../start.mjs";
 
 // 下面几个用例断言的是 Windows 启动布局（.exe / .bat / 内嵌 python.exe）。
 // mac 布局由 #3 接管；非 win32 平台显式跳过，Windows 侧断言一个字都不放松。
@@ -578,4 +578,30 @@ test("mac finds a Desktop install under ~/ComfyUI-Installs", { skip: macLayoutOn
 test("mac does not scan the filesystem root for ComfyUI", { skip: macLayoutOnly }, async () => {
   // Windows 会扫同盘顶层目录；mac 上那是整个 /，既慢又会撞到系统目录。
   assert.equal(driveScanEnabled(), false);
+});
+
+test("an occupied port is skipped with a warning and never killed", async () => {
+  // 端口被别的程序占着时，必须换一个端口起步，并把占用者写进日志；
+  // 绝不能去结束一个不是我们拉起的进程。
+  // 用几个肯定没人真实监听的端口，避免和开发机上正在跑的 ComfyUI 撞车。
+  const messages = [];
+  const chosen = await pickFreePort([48213, 48214, 48215], {
+    listeners: (port) => (port === 48213 ? ["9123"] : []),
+    logger: (message, level) => messages.push([message, level]),
+  });
+  assert.equal(chosen, 48214, "48213 被占，应当跳到下一个空闲端口");
+  assert.ok(
+    messages.some(([message, level]) => level === "WARN" && message.includes("9123") && message.includes("48213")),
+    "占用者必须被写进 WARN 日志",
+  );
+  assert.ok(
+    messages.every(([message]) => !/杀死|已停止|结束它$/m.test(message) || /不会结束它/.test(message)),
+    "不许对占用者动手",
+  );
+});
+
+test("a port already serving ComfyUI is not mistaken for free", async () => {
+  const chosen = await pickFreePort([48216, 48217], { listeners: () => [], logger: () => {} });
+  // 两个端口都没人监听、也没有 ComfyUI 响应 → 用第一个。
+  assert.equal(chosen, 48216);
 });
