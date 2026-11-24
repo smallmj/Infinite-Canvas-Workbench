@@ -300,8 +300,9 @@ test("local H3 passes the English language directive to the workflow", async () 
         engine: "local",
     });
     assert.ok(submitted, "workflow was not submitted");
-    assert.match(submitted["3"].inputs["系统提示词"], /Write every field body in English/);
-    assert.match(submitted["3"].inputs["系统提示词"], /Chinese dialogue stays Chinese/);
+    // v0.25.0 起本地 H3 走 llama.cpp 节点，system prompt 字段统一为英文名 system_prompt。
+    assert.match(submitted["3"].inputs.system_prompt, /Write every field body in English/);
+    assert.match(submitted["3"].inputs.system_prompt, /Chinese dialogue stays Chinese/);
 });
 
 
@@ -387,7 +388,10 @@ test("cloud H3 retries with temperature=1 when the provider rejects 0.6", async 
         assert.equal(bodies.length, 2);
         assert.equal(bodies[0].temperature, 0.6);
         assert.equal(bodies[1].temperature, 1);
-        assert.equal(result.prompt, "optimized prompt");
+        // 清洗阶段会补上写死的「无字幕/无配乐」产品规则（v0.25.0 起），
+        // 所以正文断言用前缀 + 规则行，而不是整串相等。
+        assert.match(result.prompt, /^optimized prompt/);
+        assert.match(result.prompt, /No subtitles, no captions, no on-screen text, no watermarks; no background music\./);
     } finally {
         await new Promise((resolve) => server.close(resolve));
     }

@@ -19,14 +19,18 @@ test("VDN workflow runs one eight-step SelfLift pass without SigmaRefiner", () =
     assert.deepEqual(plan, { total: 8, steps: { 78: 8 }, absolute: { 78: true } });
 });
 
-test("three VDN entries share the eight-step backend and refine tiers", () => {
+test("the VDN entry shares the eight-step backend and refine tiers", () => {
     const registry = readJson("registry.json");
     const ids = new Set(["video-h3-ref2va", "video-h3-t2v", "video-h3-frames"]);
     const entries = registry.workflows.filter((entry) => ids.has(entry.id));
-    assert.equal(entries.length, 3);
+    // v0.25.0 把 H3 收敛成 VDN / 无VDN 两条：文生、首尾帧并入合并条目
+    // （video-h3-* 直接映射到 video-h3-ref2va + 模式），注册表里不再单独列出。
+    assert.deepEqual(entries.map((entry) => entry.id), ["video-h3-ref2va"]);
     for (const entry of entries) {
         assert.equal(entry.file, "h3-ref2va-drama-vdn.json");
-        assert.match(entry.description, /8 NFE/);
+        // 合并后的卡片文案不再写「8 NFE」，改写成「SelfLift 单采」；步数由下面的
+        // steps / transition_step 默认值保证，仍是同一条八步后端。
+        assert.match(entry.description, /SelfLift 单采/);
         assert.doesNotMatch(entry.description, /9 NFE|SigmaRefiner/);
         const steps = entry.parameters.find((parameter) => parameter.key === "steps");
         assert.equal(steps.default, 8);
