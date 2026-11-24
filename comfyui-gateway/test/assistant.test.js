@@ -239,7 +239,8 @@ test("assistant manager starts on demand, reuses and stops", async () => {
         assert.equal(second.running, true);
         assert.equal(second.url, first.url);
 
-        const online = await manager.status();
+        // 启动是异步的：等到健康探测通过再断言「在线」与服务版本，避免慢机器上抢跑。
+        const online = await waitForStatus(manager, (snapshot) => snapshot.online === true);
         assert.equal(online.running, true);
         assert.equal(online.online, true);
         assert.equal(online.serviceVersion, "0.3.1");
