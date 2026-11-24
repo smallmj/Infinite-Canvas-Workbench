@@ -662,6 +662,32 @@ export function createResourceManager({
         return resolveComfyPython(config, root, { probeProcess: true });
     }
 
+    // 写入前的可写性预检。
+    //
+    // 为什么不能只靠后面 fsp.mkdir / rename 的报错：mac 上的 TCC 与只读挂载会让
+    // 写入在**很深的地方**才失败（.part 打开时 EACCES），用户看到的是
+    // 「permission denied + 一个临时文件路径」，既看不懂也不知道该改哪里。
+    // 这里先在目标目录真的写一个探针文件，把失败翻译成一句人话。
+    async function assertWritable(dir) {
+        const probe = path.join(dir, `.icw-write-probe-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+        try {
+            await fsp.mkdir(dir, { recursive: true });
+            await fsp.writeFile(probe, "1", "utf8");
+            await fsp.unlink(probe);
+        } catch (error) {
+            await fsp.unlink(probe).catch(() => {});
+            const hint =
+                error?.code === "EACCES" || error?.code === "EPERM"
+                    ? "目录不可写（只读挂载、权限不足，或系统隐私保护挡住了这个位置）。"
+                    : error?.code === "EROFS"
+                      ? "目录位于只读文件系统。"
+                      : "无法写入目标目录。";
+            const wrapped = new Error(`目标目录不可写：${dir}。${hint}`);
+            wrapped.hint = `请确认这个目录的权限，或在设置里把它换成一个可写的模型目录。原始错误：${error?.code || ""} ${error?.message || ""}`.trim();
+            throw wrapped;
+        }
+    }
+
     function canWrite(dir) {
         try {
             fs.accessSync(dir, fs.constants.W_OK);
@@ -2214,7 +2240,8 @@ export function createResourceManager({
         const repaired = await repairUnderscoredTarget(resource, root, target, jobItem, signal);
         if (repaired) return;
         const part = `${target}.part`;
-        await fsp.mkdir(path.dirname(target), { recursive: true });
+        // 先确认能写，再谈下载：不要在拉了几百 MB 之后才在 .part 打开时炸。
+        await assertWritable(path.dirname(target));
         const sources = installSources(resource, allowOverseas?.());
         if (resource.size) {
             const free = await fsp.statfs(path.dirname(target)).catch(() => null);
