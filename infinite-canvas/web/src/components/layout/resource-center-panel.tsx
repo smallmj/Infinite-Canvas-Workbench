@@ -3,6 +3,8 @@ import { AlertTriangle, ChevronDown, Download, HardDriveDownload, RefreshCw, Ser
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useResourceCapability } from "@/components/layout/use-resource-capability";
+
 import {
     cancelResourceJob,
     fetchResourceJob,
@@ -27,6 +29,7 @@ const copyByLocale = {
     zh: {
         title: "添加工作流",
         subtitle: "只下载缺失的资源；已有同名模型会直接复用，不会重复下载。",
+        remoteBlocked: "远端模式不拥有执行端的文件系统，资源安装整块不可用。",
         refresh: "重新扫描",
         installSelected: "安装选中",
         installPack: "安装此包",
@@ -136,6 +139,7 @@ const copyByLocale = {
     en: {
         title: "Add workflows",
         subtitle: "Only missing files are downloaded. Existing models with the same name are reused.",
+        remoteBlocked: "Remote mode does not own the executor's filesystem, so resource installation is unavailable.",
         refresh: "Rescan",
         installSelected: "Install selected",
         installPack: "Install pack",
@@ -430,6 +434,9 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
     };
     const { i18n } = useTranslation();
     const copy = i18n.language.startsWith("zh") ? copyByLocale.zh : copyByLocale.en;
+    // 远端模式下资源层整块不可用：按钮灰掉并写明原因，而不是点了才报错。
+    const resourceCapability = useResourceCapability();
+    const installBlocked = resourceCapability.blocked;
     const config = useConfigStore((state) => state.config);
     const [customWorkflowOpen, setCustomWorkflowOpen] = useState(false);
     const [status, setStatus] = useState<ResourceStatus | null>(null);
@@ -820,11 +827,17 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                         <Button size="small" icon={<RefreshCw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />} loading={refreshing} onClick={() => void load(true)}>
                             {copy.refresh}
                         </Button>
-                        <Button size="small" type="primary" icon={<Download className="size-3.5" />} disabled={!installIds.length || Boolean(job && ["running"].includes(job.status))} onClick={() => void startInstall({ ids: installIds })}>
+                        <Button size="small" type="primary" icon={<Download className="size-3.5" />} disabled={installBlocked || !installIds.length || Boolean(job && ["running"].includes(job.status))} onClick={() => void startInstall({ ids: installIds })}>
                             {copy.installSelected}
                         </Button>
                     </div>
                 </div>
+                {installBlocked ? (
+                    <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] leading-4 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                        <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                        <span>{resourceCapability.reason || copy.remoteBlocked}</span>
+                    </div>
+                ) : null}
                 {status?.comfyRoot && !status.comfyReachable ? <div className="mt-2 flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400"><AlertTriangle className="size-3.5" />{copy.notReachable}</div> : null}
                 {status?.indexError ? <div className="mt-2 break-all text-[11px] text-amber-600 dark:text-amber-400"><span className="inline-flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" />{copy.indexError}</span>{status.indexError}</div> : null}
                 {!status?.indexError && status?.indexWarning ? <div className="mt-2 break-all text-[11px] text-stone-500 dark:text-stone-400"><span className="inline-flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" />{copy.indexWarning}</span>{status.indexWarning}</div> : null}
@@ -987,7 +1000,7 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                     <div className="min-w-0 flex-1">{headerBody}</div>
                                 )}
                                 {!pack.planned && packInstallIds.length ? (
-                                    <Button size="small" icon={<Download className="size-3.5" />} disabled={Boolean(job && job.status === "running")} onClick={(event) => { event.stopPropagation(); void startInstall({ ids: packInstallIds }); }}>
+                                    <Button size="small" icon={<Download className="size-3.5" />} disabled={installBlocked || Boolean(job && job.status === "running")} onClick={(event) => { event.stopPropagation(); void startInstall({ ids: packInstallIds }); }}>
                                         {copy.installPack}
                                     </Button>
                                 ) : null}
@@ -1087,7 +1100,7 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                                                     ) : null}
                                                                     {workflow.installIds.length ? (
                                                                         <div className="mt-2 flex justify-end">
-                                                                            <Button size="small" icon={<Download className="size-3.5" />} onClick={() => void startInstall({ ids: workflow.installIds })} disabled={Boolean(job && job.status === "running")}>
+                                                                            <Button size="small" icon={<Download className="size-3.5" />} onClick={() => void startInstall({ ids: workflow.installIds })} disabled={installBlocked || Boolean(job && job.status === "running")}>
                                                                                 {copy.installWorkflow}
                                                                             </Button>
                                                                         </div>
