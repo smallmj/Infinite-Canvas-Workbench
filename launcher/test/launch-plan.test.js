@@ -605,3 +605,45 @@ test("a port already serving ComfyUI is not mistaken for free", async () => {
   // 两个端口都没人监听、也没有 ComfyUI 响应 → 用第一个。
   assert.equal(chosen, 48216);
 });
+
+// 网关判定「执行端是否归启动器所有」时读这一条事实。纯函数，两个平台都跑：
+// 它只看本启动器手里有没有这个子进程，与监听地址是不是回环无关。
+test("comfy ownership reports the launcher-held child, never the listening address", async () => {
+    const { describeComfyOwnership } = await import("../start.mjs");
+
+    // 本启动器拉起的子进程：拥有进程所有权。
+    const owned = describeComfyOwnership({
+        child: { pid: 4242, exitCode: null, signalCode: null },
+        adoptedUrl: "",
+        comfyUrl: "http://127.0.0.1:8188",
+    });
+    assert.equal(owned.ownedProcess, true);
+    assert.equal(owned.pid, 4242);
+    assert.equal(owned.relation, "spawn");
+
+    // 用户自己开的实例，启动器只是按端口接管：没有子进程句柄。
+    const adopted = describeComfyOwnership({
+        child: null,
+        adoptedUrl: "http://127.0.0.1:8188",
+        comfyUrl: "http://127.0.0.1:8188",
+    });
+    assert.equal(adopted.ownedProcess, false);
+    assert.equal(adopted.pid, null);
+    assert.equal(adopted.relation, "adopt");
+    assert.equal(adopted.url, "http://127.0.0.1:8188");
+
+    // 子进程已经退出：不能再声称拥有它。
+    const exited = describeComfyOwnership({
+        child: { pid: 4242, exitCode: 0, signalCode: null },
+        adoptedUrl: "",
+        comfyUrl: "http://127.0.0.1:8188",
+    });
+    assert.equal(exited.ownedProcess, false);
+    assert.equal(exited.relation, "none");
+
+    // 完全没有执行端时也不能出错。
+    const none = describeComfyOwnership({ child: null, adoptedUrl: "", comfyUrl: "" });
+    assert.equal(none.ownedProcess, false);
+    assert.equal(none.relation, "none");
+    assert.equal(none.url, "");
+});

@@ -1475,6 +1475,25 @@ async function stopAdoptedComfyProcess(label) {
 }
 
 /**
+ * 「执行端是否归本启动器所有」这一事实的唯一出口。
+ *
+ * 判据只有一条：本启动器手里有没有这个子进程（且它还活着）。
+ * 监听地址是不是回环不参与判断 —— 本机上一个用户自己开的 ComfyUI
+ * 同样监听 127.0.0.1，但它不归我们所有。
+ */
+export function describeComfyOwnership({ child = null, adoptedUrl = "", comfyUrl = "" } = {}) {
+  const alive = Boolean(child && child.pid && child.exitCode === null && child.signalCode === null);
+  const url = String((alive ? comfyUrl : adoptedUrl || comfyUrl) || "").replace(/\/+$/, "");
+  return {
+    ownedProcess: alive,
+    pid: alive ? child.pid : null,
+    // spawn = 我们拉起的；adopt = 已在运行、我们按端口接管；none = 没有可指认的执行端。
+    relation: alive ? "spawn" : adoptedUrl ? "adopt" : "none",
+    url,
+  };
+}
+
+/**
  * 结束本启动器拉起的子进程。
  * detached 拉起的（ComfyUI）按进程组杀，孙进程一起走；网关不是 detach 的，
  * 按单进程杀 —— 对 `-pid` 发信号会打到启动器自己的组。
@@ -1793,6 +1812,17 @@ async function startControlServer(cfg) {
       const pathname = new URL(req.url, "http://127.0.0.1").pathname;
       if (req.method === "GET" && pathname === "/health") {
         res.end(JSON.stringify({ ok: true, restarting: state.restarting }));
+        return;
+      }
+      // 只读事实：网关靠它判定所有权，从而决定能力矩阵与远端模式的拦截。
+      // 与控制口其它接口一样只讲话、不做事，可以安全地被频繁轮询。
+      if (req.method === "GET" && pathname === "/comfy-ownership") {
+        const ownership = describeComfyOwnership({
+          child: state.comfyChild,
+          adoptedUrl: state.adoptedComfyUrl || "",
+          comfyUrl: state.comfyUrl || cfg.comfyUrl || "",
+        });
+        res.end(JSON.stringify({ ok: true, ...ownership, adoptedUrl: state.adoptedComfyUrl || "" }));
         return;
       }
       if (req.method === "POST" && !isTrustedControlRequest(req)) {

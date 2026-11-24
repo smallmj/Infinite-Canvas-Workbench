@@ -264,6 +264,18 @@ export function createComfyClient({ baseUrl, timeoutMs = 10 * 60 * 1000, retryAt
       timeout: 15000,
     });
 
+  // 连接配置改地址后的显式重设入口：没有它，activeBase 只会在自动发现里变，
+  // 用户改了配置就必须重启网关。自动发现逻辑保留不动，下一次连不上时照样会重新探端口。
+  function setBaseUrl(nextUrl) {
+    const value = String(nextUrl || "").replace(/\/+$/, "");
+    if (!value) throw new Error("ComfyUI baseUrl 不能为空");
+    activeBase = value;
+    // 换了地址就作废上一次发现的时间窗口，避免改完配置还被旧的 15s 节流挡住。
+    lastDiscoverAt = 0;
+    discovery = null;
+    return activeBase;
+  }
+
   const objectInfo = () => request("/object_info", { timeout: 30000 });
   const systemStats = () => request("/system_stats", { timeout: 60000 });
   // ComfyUI 会把 extra_model_paths.yaml / 目录映射后的真实路径都列出来；
@@ -288,5 +300,5 @@ export function createComfyClient({ baseUrl, timeoutMs = 10 * 60 * 1000, retryAt
     }
   }
 
-  return { baseUrl: () => activeBase, configuredBaseUrl: () => base, request, submit, history, view, uploadImage, interrupt, cancel, freeMemory, objectInfo, systemStats, folderPaths, queue, isReachable };
+  return { baseUrl: () => activeBase, configuredBaseUrl: () => base, setBaseUrl, request, submit, history, view, uploadImage, interrupt, cancel, freeMemory, objectInfo, systemStats, folderPaths, queue, isReachable };
 }
