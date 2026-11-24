@@ -48,6 +48,13 @@ export function slugify(value, fallback = "workflow") {
   return slug || fallback;
 }
 
+// ComfyUI 的模型类清单里可能带子目录，而且执行端可能是 Windows（Krea2\a.safetensors）。
+// 外壳可能跑在 mac 上，而 path.basename 只认本机分隔符，所以先把 \ 归一成 / 再取末段：
+// 两种分隔符在 Windows/mac 上都会切出同一个文件名（Windows 的 path.basename 本来就认 \ 和 /）。
+export function fileBaseName(value, ext = "") {
+  return path.posix.basename(String(value || "").replace(/\\/g, "/"), ext);
+}
+
 export function safeFileName(value) {
   return path.basename(String(value || "file")).replace(/[^\w.-]+/g, "_");
 }

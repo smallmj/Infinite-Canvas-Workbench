@@ -304,9 +304,7 @@
         "sage_h3"
       ],
       "workflows": [
-        "video-h3-ref2va-novdn",
-        "video-h3-t2v-novdn",
-        "video-h3-frames-novdn"
+        "video-h3-ref2va-novdn"
       ],
       "family": "h3",
       "tier": "quality",

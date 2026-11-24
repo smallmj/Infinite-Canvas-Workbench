@@ -911,7 +911,8 @@ test("krea2 and four-view packs keep the base workflow and standalone resource e
     ]);
     assert.equal(index.resources.some((item) => item.id === "krea2_darkbrush_lora"), false);
     assert.equal(index.resources.some((item) => item.id === "krea2_retroanime_lora"), false);
-    assert.equal(index.resources.length, 89);
+    // 数量跟着随包 authored 索引（2026.11.18-3：新增 HyperFlow / H3-Image / YuE2 等资源）。
+    assert.equal(index.resources.length, 107);
 });
 
 test("moss pack no longer ships Balanced workflows or the local bake resource", () => {
@@ -1012,11 +1013,9 @@ test("h3 pack exposes only noVDN workflows while keeping VDN runtime dependencie
     assert.equal(pack.planned, false);
     assert.equal(pack.optional, true);
     assert.equal(pack.autoRecommend, false);
-    assert.deepEqual(pack.workflows, [
-        "video-h3-ref2va-novdn",
-        "video-h3-t2v-novdn",
-        "video-h3-frames-novdn",
-    ]);
+    // v0.25.0 把 H3 收敛成一条合并条目；t2v/frames 的 noVDN 卡片变成模式（hidden），
+    // 但依赖仍留在 workflowDependencies 供已安装用户做运行期检查。
+    assert.deepEqual(pack.workflows, ["video-h3-ref2va-novdn"]);
     const byId = new Map(index.resources.map((item) => [item.id, item]));
     const optional = new Set(pack.optionalResources || []);
     const required = pack.resources.filter((id) => !optional.has(id));
@@ -1046,10 +1045,18 @@ test("h3 pack exposes only noVDN workflows while keeping VDN runtime dependencie
     assert.equal(decoderEngine.builder.kind, "h3-trt-vae");
     assert.deepEqual(decoderEngine.requires, ["h3_vae_onnx_decoder", "h3_vae_onnx_decoder_data"]);
     const registry = JSON.parse(fs.readFileSync(new URL("../workflows/registry.json", import.meta.url), "utf8"));
-    for (const id of ["video-h3-ref2va", "video-h3-t2v", "video-h3-frames", "video-h3-character-swap"]) {
+    // v0.25.0 把 video-h3-t2v / video-h3-frames 合并进 video-h3-ref2va（按其模式切换），
+    // 所以注册表里只剩合并条目和两个 hidden 的 noVDN 变体，它们都必须仍可被调用。
+    for (const id of ["video-h3-ref2va", "video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn", "video-h3-character-swap"]) {
         const workflow = registry.workflows.find((item) => item.id === id);
         assert.ok(workflow, `${id} must remain registered for installed users`);
+    }
+    for (const id of ["video-h3-ref2va", "video-h3-ref2va-novdn", "video-h3-character-swap"]) {
+        const workflow = registry.workflows.find((item) => item.id === id);
         assert.notEqual(workflow.hidden, true, `${id} must remain callable after resource cards are hidden`);
+    }
+    for (const id of ["video-h3-t2v", "video-h3-frames"]) {
+        assert.equal(registry.workflows.some((item) => item.id === id), false, `${id} was merged into video-h3-ref2va`);
     }
     const ids = new Set(index.resources.map((item) => item.id));
     assert.equal(ids.size, index.resources.length, "duplicate resource ids");
@@ -1086,7 +1093,7 @@ test("resource status exposes standalone four-view and hides all VDN workflow ca
         assert.equal(krea2.optionalIds.includes("krea2_four_view_lora"), false);
 
         const h3 = status.packs.find((pack) => pack.id === "h3");
-        assert.deepEqual(h3.workflows, ["video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn"]);
+        assert.deepEqual(h3.workflows, ["video-h3-ref2va-novdn"]);
         assert.deepEqual(h3.workflowDependencies.map((workflow) => workflow.id), [
             "video-h3-ref2va-novdn",
             "video-h3-t2v-novdn",
@@ -1489,7 +1496,7 @@ test("remote resource index falls back to the backup URL", async () => {
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = server.address().port;
-    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify({ schema: 1, version: "local-test", packs: [], resources: [] }), "utf8");
+    // 没有本机索引时才会走远端（v0.25.0 起 refresh 只用本机索引，不再强制拉远端）。
     const manager = createResourceManager({
         config: {
             rootDir: root,
@@ -1511,6 +1518,13 @@ test("remote resource index falls back to the backup URL", async () => {
         const status = manager.status();
         assert.equal(status.indexVersion, "backup-test");
         assert.equal(status.indexSource, "remote-backup");
+
+        // 一旦本机索引存在，重扫只换算出本机安装状态，远端（可能更旧）不覆盖本地新增卡。
+        await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify({ schema: 1, version: "local-test", packs: [], resources: [] }), "utf8");
+        await manager.refresh();
+        const local = manager.status();
+        assert.equal(local.indexVersion, "local-test");
+        assert.equal(local.indexSource, "local");
     } finally {
         await new Promise((resolve) => server.close(resolve));
         await fsp.rm(root, { recursive: true, force: true });
@@ -1550,14 +1564,30 @@ test("packs declare weights and only bundled or sha-pinned third-party nodes", (
         for (const id of pack.resources || []) {
             const resource = byId.get(id);
             if (resource?.type === "node") {
-                // 插件包允许把随包节点作为“手动勾选修复”入口，但不能变成必装或自动推荐。
+                // v0.25.0 的包会带「必装」节点，但只限随包分发（autoInstall + resources/nodes）
+                // 的那种：启动器从本地复制，永远不从远端下载第三方节点。
+                if (resource.autoInstall === true) {
+                    assert.match(String(resource.bundleDir || ""), /^resources\/nodes\//, `${pack.id} required node ${id} must ship in resources/nodes`);
+                    assert.match(String(resource.target || ""), /^custom_nodes\//, `${pack.id} required node ${id} must land in custom_nodes`);
+                    assert.ok((resource.sources || []).some((source) => source?.kind === "bundled"), `${pack.id} required node ${id} must list a bundled source`);
+                    assert.equal(pack.optional, true, `${pack.id} must stay optional while it ships nodes`);
+                    assert.equal(pack.autoRecommend === false, true, `${pack.id} must not auto-recommend node ${id}`);
+                    continue;
+                }
+                // 需要用户从远端安装的第三方节点仍然只能作为可选修复入口。
                 assert.ok(optional.has(id), `${pack.id} lists required node ${id}`);
                 assert.equal(pack.optional, true, `${pack.id} must be optional to list user-installed node ${id}`);
                 assert.equal(pack.autoRecommend === false, true, `${pack.id} must not auto-recommend node ${id}`);
                 continue;
             }
             if (!optional.has(id)) {
-                assert.equal(resource?.type, "pip", `${pack.id} declares ${id} as required; only runtime pip resources may be required`);
+                // 必装资源要么是运行库（pip），要么是权重/编译产物，且必须声明落点；
+                // 「必需权重」自 v0.25.0 起是选择功能包即装默认变体的语义。
+                assert.equal(["pip", "model", "bake"].includes(resource?.type), true, `${pack.id} declares ${id} as required with type ${resource?.type}`);
+                assert.ok(String(resource?.target || "").trim(), `${pack.id} required ${id} needs a target`);
+                assert.notEqual(resource?.downloadable, false, `${pack.id} required ${id} must not be retired`);
+            } else {
+                assert.ok(resource, `${pack.id} lists unknown optional ${id}`);
             }
         }
         for (const [workflowId, ids] of Object.entries(pack.workflowDependencies || {})) {
@@ -1569,7 +1599,9 @@ test("packs declare weights and only bundled or sha-pinned third-party nodes", (
                         // 随包节点由启动器从 bundleDir 复制，不走远端下载，因此不钉 sha256。
                         assert.match(String(resource.bundleDir || ""), /^resources\/nodes\//, `${id} bundled node needs bundleDir`);
                         assert.match(String(resource.target || ""), /^custom_nodes\//, `${id} bundled node needs custom_nodes target`);
-                        assert.ok(resource.sources.every((source) => source?.kind === "bundled"), `${id} bundled node must not list remote sources`);
+                        // 随包节点可以有上游仓库 URL 作为来源标注/退路，但必须自己带 bundled 来源，
+                        // 启动器实际复制的是 bundleDir，不会去远端下载。
+                        assert.ok(resource.sources.some((source) => source?.kind === "bundled"), `${id} bundled node must list a bundled source`);
                     } else {
                         assert.match(String(resource.sha256 || ""), /^[0-9a-f]{64}$/, `${workflowId} node ${id} must pin sha256`);
                     }
