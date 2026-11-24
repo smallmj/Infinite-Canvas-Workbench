@@ -8,6 +8,7 @@ import {
     clearExtraModelPathsCache,
     collectModelRoots,
     desktopAppSupportDir,
+    desktopInstanceFor,
     readDesktopSettings,
     resolveModelRootPlan,
 } from "../src/model-paths.js";
@@ -33,17 +34,34 @@ comfy.desktop_0:
     t2i_adapter/
 `;
 
-async function makeDesktop({ settings = null, yaml = DESKTOP_YAML, instanceId = "inst-1795490061561" } = {}) {
+const INSTANCE_ID = "inst-1795490061561";
+
+/**
+ * 一个「Desktop 装了、并且它管着这个 comfyDir」的现场。
+ * installations.json 是判断「眼前这个实例归不归 Desktop 管」的唯一依据，
+ * 所以夹具必须连它一起造，否则测的就不是真实形态。
+ */
+async function makeDesktop({ settings = null, yaml = DESKTOP_YAML, instanceId = INSTANCE_ID, registerInstance = true } = {}) {
     const home = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-desktop-home-"));
     const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    const installPath = path.join(home, "ComfyUI-Installs", "ComfyUI");
+    const comfyRoot = path.join(installPath, "ComfyUI");
     await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.mkdir(path.join(comfyRoot, "models", "upscale_models"), { recursive: true });
+    if (registerInstance) {
+        await fsp.writeFile(
+            path.join(appSupport, "installations.json"),
+            JSON.stringify([{ id: instanceId, installPath, status: "installed" }], null, 2),
+            "utf8",
+        );
+    }
     if (yaml !== null) {
         await fsp.writeFile(path.join(appSupport, "instance-model-paths", `${instanceId}.yaml`), yaml, "utf8");
     }
     if (settings !== null) {
         await fsp.writeFile(path.join(appSupport, "settings.json"), JSON.stringify(settings, null, 2), "utf8");
     }
-    return { home, appSupport };
+    return { home, appSupport, appSupportDir: appSupport, installPath, comfyRoot };
 }
 
 test("desktopAppSupportDir resolves the standard per-OS location instead of a hardcoded machine path", () => {
@@ -57,32 +75,36 @@ test("desktopAppSupportDir resolves the standard per-OS location instead of a ha
 });
 
 test("parses the Desktop-generated instance-model-paths yaml, quoted keys included", async () => {
-    const { appSupport } = await makeDesktop();
-    const plan = resolveModelRootPlan({
-        dir: "upscale_models",
-        appSupportDir: appSupport,
-        desktopSettings: null,
-        folderPaths: {},
-        comfyRoot: "",
-    });
-    assert.equal(plan.source, "desktop-yaml");
-    assert.deepEqual(plan.roots, [path.join("/shared/models", "upscale_models")]);
+    const { appSupportDir, comfyRoot, home } = await makeDesktop();
+    try {
+        const plan = resolveModelRootPlan({ dir: "upscale_models", appSupportDir, comfyRoot, folderPaths: {} });
+        assert.equal(plan.source, "desktop-yaml");
+        assert.deepEqual(plan.roots, [path.join("/shared/models", "upscale_models")]);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
 });
 
 test("a quoted-key yaml still parses multi-line categories", async () => {
-    const { appSupport } = await makeDesktop();
-    const plan = resolveModelRootPlan({ dir: "controlnet", appSupportDir: appSupport, folderPaths: {} });
-    // controlnet: |- 是块标量，两行都要展开成独立目录，且相对于 base_path。
-    assert.deepEqual(plan.roots, [path.join("/shared/models", "controlnet"), path.join("/shared/models", "t2i_adapter")]);
+    const { appSupportDir, comfyRoot, home } = await makeDesktop();
+    try {
+        const plan = resolveModelRootPlan({ dir: "controlnet", appSupportDir, comfyRoot, folderPaths: {} });
+        // controlnet: |- 是块标量，两行都要展开成独立目录，且相对于 base_path。
+        assert.deepEqual(plan.roots, [path.join("/shared/models", "controlnet"), path.join("/shared/models", "t2i_adapter")]);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
 });
 
 test("Desktop settings.json modelsDirs wins over the generated yaml", async () => {
-    const { appSupport } = await makeDesktop({
-        settings: { modelsDirs: ["/explicit/models"] },
-    });
-    const plan = resolveModelRootPlan({ dir: "upscale_models", appSupportDir: appSupport, folderPaths: {} });
-    assert.equal(plan.source, "desktop-settings");
-    assert.deepEqual(plan.roots, [path.join("/explicit/models", "upscale_models")]);
+    const { appSupportDir, comfyRoot, home } = await makeDesktop({ settings: { modelsDirs: ["/explicit/models"] } });
+    try {
+        const plan = resolveModelRootPlan({ dir: "upscale_models", appSupportDir, comfyRoot, folderPaths: {} });
+        assert.equal(plan.source, "desktop-settings");
+        assert.deepEqual(plan.roots, [path.join("/explicit/models", "upscale_models")]);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
 });
 
 test("readDesktopSettings tolerates a BOM, a missing file and malformed JSON", async () => {
@@ -101,28 +123,46 @@ test("readDesktopSettings tolerates a BOM, a missing file and malformed JSON", a
 });
 
 test("the executor's reported folder paths still outrank Desktop config", async () => {
-    const { appSupport } = await makeDesktop({ settings: { modelsDirs: ["/desktop/models"] } });
-    const plan = resolveModelRootPlan({
-        dir: "upscale_models",
-        appSupportDir: appSupport,
-        folderPaths: { upscale_models: ["/live/upscale_models"] },
-    });
-    assert.equal(plan.source, "folder-paths");
-    assert.deepEqual(plan.roots[0], path.resolve("/live/upscale_models"));
+    const { appSupportDir, comfyRoot, home } = await makeDesktop({ settings: { modelsDirs: ["/desktop/models"] } });
+    try {
+        const plan = resolveModelRootPlan({
+            dir: "upscale_models",
+            appSupportDir,
+            comfyRoot,
+            folderPaths: { upscale_models: ["/live/upscale_models"] },
+        });
+        assert.equal(plan.source, "folder-paths");
+        assert.deepEqual(plan.roots[0], path.resolve("/live/upscale_models"));
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
 });
 
-test("<comfyDir>/models is only the last resort, after Desktop resolution", async () => {
-    const { appSupport } = await makeDesktop();
-    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-comfy-root-"));
+test("explicit user roots outrank everything, including a live folder path", async () => {
+    const { appSupportDir, comfyRoot, home } = await makeDesktop({ settings: { modelsDirs: ["/desktop/models"] } });
     try {
-        await fsp.mkdir(path.join(root, "models", "upscale_models"), { recursive: true });
-        const withDesktop = resolveModelRootPlan({ dir: "upscale_models", appSupportDir: appSupport, comfyRoot: root, folderPaths: {} });
-        assert.equal(withDesktop.source, "desktop-yaml");
-        const withoutDesktop = resolveModelRootPlan({ dir: "upscale_models", appSupportDir: path.join(root, "absent"), comfyRoot: root, folderPaths: {} });
-        assert.equal(withoutDesktop.source, "comfy-models");
-        assert.deepEqual(withoutDesktop.roots, [path.join(root, "models", "upscale_models")]);
+        const plan = resolveModelRootPlan({
+            dir: "upscale_models",
+            explicitRoots: ["/mine/upscale"],
+            appSupportDir,
+            comfyRoot,
+            folderPaths: { upscale_models: ["/live/upscale_models"] },
+        });
+        assert.equal(plan.source, "explicit");
+        assert.deepEqual(plan.roots, [path.resolve("/mine/upscale")]);
     } finally {
-        await fsp.rm(root, { recursive: true, force: true });
+        await fsp.rm(home, { recursive: true, force: true });
+    }
+});
+
+test("<comfyDir>/models is the last resort when Desktop does not apply", async () => {
+    const { appSupportDir, comfyRoot, home } = await makeDesktop({ yaml: null });
+    try {
+        const plan = resolveModelRootPlan({ dir: "upscale_models", appSupportDir, comfyRoot, folderPaths: {} });
+        assert.equal(plan.source, "comfy-models");
+        assert.deepEqual(plan.roots, [path.join(comfyRoot, "models", "upscale_models")]);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
     }
 });
 
@@ -134,25 +174,66 @@ test("remote mode reports no local model root at all", () => {
 });
 
 test("collectModelRoots includes the Desktop-derived root for installs and scans", async () => {
-    const { appSupport } = await makeDesktop();
-    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-collect-"));
+    const { appSupportDir, comfyRoot, home } = await makeDesktop();
     try {
-        await fsp.mkdir(path.join(root, "models", "upscale_models"), { recursive: true });
         clearExtraModelPathsCache();
-        const roots = collectModelRoots({
-            dir: "upscale_models",
-            folderPaths: {},
-            comfyRoot: root,
-            desktop: { appSupportDir: appSupport },
-        });
+        const roots = collectModelRoots({ dir: "upscale_models", folderPaths: {}, comfyRoot, desktop: { appSupportDir } });
         const normalized = roots.map((entry) => entry.split(path.sep).join("/"));
-        assert.ok(normalized.includes("/shared/models/upscale_models"), `Desktop root missing: ${JSON.stringify(normalized)}`);
-        // Desktop 解析成功时，<comfyRoot>/models 不再抢在前面：它是执行端根本不看的那棵树。
+        assert.ok(normalized.some((entry) => entry.endsWith("/shared/models/upscale_models")), `Desktop root missing: ${JSON.stringify(normalized)}`);
+        // Desktop 解析成功时，<comfyRoot>/models 排在它后面：那是执行端根本不看的那棵树。
+        const desktopAt = normalized.findIndex((entry) => entry.endsWith("/shared/models/upscale_models"));
+        const fallbackAt = normalized.indexOf(path.join(comfyRoot, "models", "upscale_models").split(path.sep).join("/"));
+        assert.ok(desktopAt < fallbackAt, `Desktop root must outrank the blind fallback: ${JSON.stringify(normalized)}`);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
+});
+
+// 这台机器上可能装着 Desktop，但眼前这个执行端**不是**它管的那个实例
+// （测试夹具、另一个 ComfyUI、用户手填的目录）。此时绝不能采信 Desktop 的共享模型库，
+// 否则我们会把权重写进用户 Desktop 目录——一次越权写入，比装错地方更难解释。
+test("an unrelated comfyDir does not inherit a Desktop instance's model root", async () => {
+    const { appSupportDir, home } = await makeDesktop();
+    const other = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-unrelated-"));
+    try {
+        await fsp.mkdir(path.join(other, "models", "upscale_models"), { recursive: true });
+        clearExtraModelPathsCache();
+        const plan = resolveModelRootPlan({ dir: "upscale_models", appSupportDir, comfyRoot: other, folderPaths: {} });
+        assert.equal(plan.source, "comfy-models", `an unrelated instance must not inherit Desktop roots: ${JSON.stringify(plan)}`);
+        const roots = collectModelRoots({ dir: "upscale_models", folderPaths: {}, comfyRoot: other, desktop: { appSupportDir } });
+        const normalized = roots.map((entry) => entry.split(path.sep).join("/"));
         assert.ok(
-            normalized.indexOf("/shared/models/upscale_models") < normalized.indexOf(path.join(root, "models", "upscale_models").split(path.sep).join("/")),
-            `Desktop root must outrank the blind fallback: ${JSON.stringify(normalized)}`,
+            !normalized.some((entry) => entry.endsWith("/shared/models/upscale_models")),
+            `Desktop root must not leak into an unrelated instance: ${JSON.stringify(normalized)}`,
         );
     } finally {
-        await fsp.rm(root, { recursive: true, force: true });
+        await fsp.rm(other, { recursive: true, force: true });
+        await fsp.rm(home, { recursive: true, force: true });
+    }
+});
+
+test("desktopInstanceFor answers null for an unrelated root and finds the owner otherwise", async () => {
+    const { appSupportDir, comfyRoot, installPath, home } = await makeDesktop();
+    try {
+        assert.equal(desktopInstanceFor({ appSupportDir, comfyRoot: "/nowhere/ComfyUI" }), null);
+        const owner = desktopInstanceFor({ appSupportDir, comfyRoot });
+        assert.equal(owner.id, INSTANCE_ID);
+        assert.equal(owner.installPath, path.resolve(installPath));
+        // 也认安装根本身（少一层 ComfyUI/ 的情况）。
+        assert.equal(desktopInstanceFor({ appSupportDir, comfyRoot: installPath }).id, INSTANCE_ID);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
+});
+
+test("an older Desktop without installations.json still yields its roots, flagged unknown", async () => {
+    const { appSupportDir, comfyRoot, home } = await makeDesktop({ registerInstance: false });
+    try {
+        assert.deepEqual(desktopInstanceFor({ appSupportDir, comfyRoot }), { unknown: true, id: "", installPath: "", yamlFile: "" });
+        const plan = resolveModelRootPlan({ dir: "upscale_models", appSupportDir, comfyRoot, folderPaths: {} });
+        assert.equal(plan.source, "desktop-yaml");
+        assert.deepEqual(plan.roots, [path.join("/shared/models", "upscale_models")]);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
     }
 });

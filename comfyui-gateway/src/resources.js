@@ -11,8 +11,9 @@ import { Transform } from "node:stream";
 import { findUnetLoader } from "./base-models.js";
 import { MODEL_LOADER_SPECS } from "./model-loaders.js";
 import { findSimilarModel, FUZZY_MODEL_EXTENSIONS } from "./model-match.js";
-import { collectModelRoots, clearExtraModelPathsCache } from "./model-paths.js";
+import { collectModelRoots, clearExtraModelPathsCache, desktopAppSupportDir, readDesktopSettings, resolveModelRootPlan } from "./model-paths.js";
 import { isManualModelCategory, manualCustomNodeRoots, manualModelRoots } from "./directories.js";
+import { classifyHost, selectDownloadSources } from "./resource-sources.js";
 import { nowIso, truncate, writeJsonAtomic } from "./util.js";
 
 const MODEL_DIRS = new Set(["diffusion_models", "text_encoders", "vae", "vae_approx", "loras", "checkpoints", "upscale_models", "latent_upscale_models", "vdn", "clip_vision", "clip_projections", "background_removal", "geometry_estimation", "LLM", "SEEDVR2"]);
@@ -297,6 +298,32 @@ function normalizeSources(resource) {
         .filter((source) => source.url || ((source.kind === "bundled" || source.kind === "bundled-dir") && source.path));
 }
 
+// 下载候选 = 按 §6.2 过滤后的源。`status()` 仍列出全部（并标注境外），
+// 但真正的网络请求只走这一份，避免「界面上看着有源、实际被静默跳过」。
+function downloadableSources(resource, allowOverseas) {
+    return selectDownloadSources(resource, { allowOverseas: Boolean(allowOverseas) });
+}
+
+/**
+ * 安装时要走的源；一个都不可用时给一句人话。
+ *
+ * 「只剩国外源」与「根本没配源」是两种完全不同的故障：前者用户只要打开开关
+ * 就能继续，所以必须点名是国外源被挡掉了，而不是报一句「没有配置下载源」。
+ */
+function installSources(resource, allowOverseas, { kind = "下载源" } = {}) {
+    const available = downloadableSources(resource, allowOverseas);
+    if (available.length) return available;
+    const all = normalizeSources(resource);
+    if (all.length && !allowOverseas) {
+        const hosts = [...new Set(all.map((source) => (source.url ? classifyHost(source.url) === "overseas" ? new URL(source.url).hostname : "" : "")).filter(Boolean))];
+        throw new Error(
+            `只有国外源，已在默认策略下跳过（${hosts.join("、") || "境外主机"}）。` +
+                `国内源不可用时可打开设置里的「允许国外源」再试。`,
+        );
+    }
+    throw new Error(`没有配置${kind}`);
+}
+
 function execFileText(file, args) {
     return new Promise((resolve, reject) => {
         execFile(file, args, { timeout: 4000, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => {
@@ -472,7 +499,19 @@ export function selectPipWheelForRuntime(resource, runtime) {
     return null;
 }
 
-export function createResourceManager({ config, setup, registry, logger, workflowVisibility = null, mainModels = null, hardware: hardwareOverride = null } = {}) {
+export function createResourceManager({
+    config,
+    setup,
+    registry,
+    logger,
+    workflowVisibility = null,
+    mainModels = null,
+    hardware: hardwareOverride = null,
+    // 连接模式与「允许国外源」由网关注入；未注入时按默认（非 remote、只用国内源）处理，
+    // 这样单独使用这个模块的调用方（含测试）行为不变。
+    connectionMode = () => "",
+    allowOverseas = () => false,
+} = {}) {
     const indexPath = path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
     const lockPath = path.join(config.dataDir, "resource-lock.json");
@@ -511,8 +550,39 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
     }
 
+    function desktopContext() {
+        // Desktop 的配置只读：我们不写、不改、不迁移它的 settings.json 与 instance-model-paths。
+        const appSupportDir = desktopAppSupportDir();
+        if (!appSupportDir) return null;
+        const settingsFile = path.join(appSupportDir, "settings.json");
+        return {
+            appSupportDir,
+            desktopSettingsFile: settingsFile,
+            desktopSettings: readDesktopSettings(settingsFile),
+        };
+    }
+
+    function modelRootPlan(dir, root = comfyRoot()) {
+        return resolveModelRootPlan({
+            dir,
+            mode: connectionMode?.() || "",
+            explicitRoots: manualRootsFor(dir),
+            folderPaths: setup?.folderPaths?.() || {},
+            comfyRoot: root,
+            comfyDir: config.comfyDir,
+            ...(desktopContext() || {}),
+        });
+    }
+
     function modelRoots(dir, root = comfyRoot()) {
-        return collectModelRoots({ dir, folderPaths: setup?.folderPaths?.() || {}, comfyDir: config.comfyDir, comfyRoot: root });
+        return collectModelRoots({
+            dir,
+            folderPaths: setup?.folderPaths?.() || {},
+            comfyDir: config.comfyDir,
+            comfyRoot: root,
+            explicitRoots: manualRootsFor(dir),
+            desktop: desktopContext(),
+        });
     }
 
     function manualRootsFor(dir) {
@@ -1205,9 +1275,18 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             license: resource.license || "",
             note: resource.note || "",
             sources: (() => {
-                const sources = normalizeSources(resource);
-                return resource.bundleDir ? [{ kind: "bundled-dir", path: resource.bundleDir, label: "内置目录" }, ...sources] : sources;
+                // 列全，但把「会/不会被真正请求」标出来：用户看到清单与开关的关系才解释得通。
+                const sources = normalizeSources(resource).map((source) => ({
+                    ...source,
+                    overseas: source.url ? classifyHost(source.url) === "overseas" : false,
+                }));
+                return resource.bundleDir ? [{ kind: "bundled-dir", path: resource.bundleDir, label: "内置目录", overseas: false }, ...sources] : sources;
             })(),
+            // 一个可下载的候选都没有时，原因要么是没配源、要么是只剩国外源被挡掉了。
+            sourcesAvailable: downloadableSources(resource, allowOverseas?.()).length,
+            overseasBlocked:
+                !downloadableSources(resource, allowOverseas?.()).length &&
+                normalizeSources(resource).some((source) => source.url && classifyHost(source.url) === "overseas"),
             requires: resource.requires || [],
             builder: resource.builder || null,
             downloadable: resource.downloadable !== false && !isRetiredResourceId(resource.id),
@@ -1987,8 +2066,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         if (repaired) return;
         const part = `${target}.part`;
         await fsp.mkdir(path.dirname(target), { recursive: true });
-        const sources = normalizeSources(resource);
-        if (!sources.length) throw new Error("没有配置下载源");
+        const sources = installSources(resource, allowOverseas?.());
         if (resource.size) {
             const free = await fsp.statfs(path.dirname(target)).catch(() => null);
             if (free && free.bavail * free.bsize < resource.size * 1.05) {
@@ -2122,12 +2200,16 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             jobItem.skipped = true;
             return;
         }
-        const sources = normalizeSources(resource);
+        const sources = downloadableSources(resource, allowOverseas?.());
         const bundleDir = resource.bundleDir ? path.resolve(config.rootDir, String(resource.bundleDir)) : "";
         if (bundleDir && !bundleDir.startsWith(`${path.resolve(config.rootDir)}${path.sep}`)) {
             throw new Error(`节点内置目录越界：${resource.bundleDir}`);
         }
-        if (!sources.length && !(bundleDir && isDir(bundleDir))) throw new Error("没有配置节点下载源");
+        // 随包目录是本地来源，不受国外源开关影响；一条网络源都没有时它仍然能把节点装上。
+        if (!sources.length && !(bundleDir && isDir(bundleDir))) {
+            installSources(resource, allowOverseas?.(), { kind: "节点下载源" });
+            throw new Error("没有配置节点下载源");
+        }
         // 每次任务独占 archive/extract，取消后的旧任务不会与新任务共享临时文件。
         const installRoot = newInstallRoot(root, resource.id);
         const temp = path.join(installRoot, "payload");
@@ -2250,8 +2332,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const archive = path.join(installRoot, "payload.zip");
         const extract = path.join(installRoot, "extract");
         await fsp.mkdir(installRoot, { recursive: true });
-        const sources = normalizeSources(resource);
-        if (!sources.length) throw new Error("没有配置下载源");
+        const sources = installSources(resource, allowOverseas?.());
         let lastError = null;
         for (const source of sources) {
             try {

@@ -170,19 +170,70 @@ function isFileAt(file) {
 }
 
 /**
+ * Desktop 的 `installations.json` 里登记了它自己管的实例。
+ * 我们只读它来回答一个问题：**眼前这个 comfyDir 是不是 Desktop 管的**。
+ *
+ * 这层判断不能省。Desktop 的模型根是「共享模型库」，一旦无条件采信，
+ * 任何一个临时目录、测试夹具、或者用户手动指定的别的 ComfyUI 实例，
+ * 都会把权重写进用户 Desktop 的共享库——那是越权的写操作，
+ * 也是这套移植里最容易悄悄造成损害的一处。
+ */
+export function desktopInstances(appSupportDir) {
+    if (!appSupportDir) return [];
+    const file = path.join(appSupportDir, "installations.json");
+    let data = null;
+    try {
+        data = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    } catch {
+        return [];
+    }
+    if (!Array.isArray(data)) return [];
+    return data
+        .filter((entry) => entry && typeof entry === "object" && typeof entry.installPath === "string" && entry.installPath.trim())
+        .map((entry) => ({ id: String(entry.id || ""), installPath: path.resolve(entry.installPath), raw: entry }));
+}
+
+function isInsideOrEqual(parent, child) {
+    if (!parent || !child) return false;
+    const rel = path.relative(parent, child);
+    return rel === "" || (!rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel));
+}
+
+/**
+ * 这个 comfyRoot 对应哪个 Desktop 实例？
+ *
+ * 返回 `null` 表示「不归 Desktop 管」——调用方必须据此退回 `<comfyDir>/models`，
+ * 而不能退回去读 Desktop 的配置。`installations.json` 不存在时返回
+ * `{ unknown: true }`：那是老版本 Desktop 或首次启动，只能按「尽力而为」处理。
+ */
+export function desktopInstanceFor({ appSupportDir = "", comfyRoot = "" } = {}) {
+    if (!appSupportDir || !comfyRoot) return null;
+    const instances = desktopInstances(appSupportDir);
+    if (!instances.length) return { unknown: true, id: "", installPath: "", yamlFile: "" };
+    const target = path.resolve(comfyRoot);
+    // 实例登记的是安装根（<home>/ComfyUI-Installs/<name>），comfyRoot 通常是它下面的 ComfyUI/；
+    // 两个方向都试，避免因为少一层目录就判成「不相干」。
+    const match = instances.find((entry) => isInsideOrEqual(entry.installPath, target) || isInsideOrEqual(target, entry.installPath));
+    if (!match) return null;
+    const yamlFile = match.id ? path.join(appSupportDir, "instance-model-paths", `${match.id}.yaml`) : "";
+    return { unknown: false, id: match.id, installPath: match.installPath, yamlFile };
+}
+
+/**
  * 从 Desktop 自己生成的 `instance-model-paths/*.yaml` 里取 base_path。
  * 只读：这个文件首行就写着「不要手改」，我们不写、不动、不迁移它。
- * 一个实例一个文件；多个实例时按文件名顺序取第一个能解析出 base_path 的。
+ * 一个实例一个文件；给了 `instanceId` 就只读那一个。
  */
-export function desktopModelRoots({ appSupportDir = "", dir = "" } = {}) {
+export function desktopModelRoots({ appSupportDir = "", dir = "", instanceId = "" } = {}) {
     if (!appSupportDir || !dir) return { roots: [], basePaths: [], files: [] };
     const dirPath = path.join(appSupportDir, "instance-model-paths");
     const keys = MODEL_DIR_KEYS[dir] || [dir];
     const roots = [];
     const basePaths = [];
     const files = [];
-    for (const name of listDir(dirPath)) {
-        if (!name.endsWith(".yaml") && !name.endsWith(".yml")) continue;
+    const names = listDir(dirPath).filter((name) => name.endsWith(".yaml") || name.endsWith(".yml"));
+    const wanted = instanceId ? names.filter((name) => name === `${instanceId}.yaml` || name === `${instanceId}.yml`) : names;
+    for (const name of wanted) {
         const file = path.join(dirPath, name);
         if (!isFileAt(file)) continue;
         const parsed = parseExtraModelPaths(file);
@@ -190,7 +241,6 @@ export function desktopModelRoots({ appSupportDir = "", dir = "" } = {}) {
         if (!found.length) continue;
         files.push(file);
         for (const base of found) {
-            // base_path 常常就是根，类别只是子目录名；两种写法都认。
             if (!basePaths.includes(base)) basePaths.push(base);
         }
         for (const entry of found) if (!roots.includes(entry)) roots.push(entry);
@@ -253,23 +303,40 @@ export function resolveModelRootPlan({
     const settings =
         desktopSettings ||
         readDesktopSettings(desktopSettingsFile || (appSupportDir ? path.join(appSupportDir, "settings.json") : ""));
-    const fromSettings = desktopSettingsRoots({ settings, dir });
-    if (fromSettings.length) {
-        return { dir, source: "desktop-settings", reason: "Comfy Desktop 设置里的 modelsDirs", roots: fromSettings.map((entry) => path.resolve(entry)) };
-    }
-    const fromYaml = desktopModelRoots({ appSupportDir, dir });
-    if (fromYaml.roots.length) {
-        return {
-            dir,
-            source: "desktop-yaml",
-            reason: "Comfy Desktop 生成的 instance-model-paths 映射（只读）",
-            roots: fromYaml.roots.map((entry) => path.resolve(entry)),
-            files: fromYaml.files,
-        };
+    // Desktop 的模型根只对**它自己管的那个实例**成立。执行端目录不归 Desktop 管时，
+    // 采信它的共享库就是把权重写进别人的目录——宁可退回 <comfyDir>/models。
+    const owner = desktopInstanceFor({ appSupportDir, comfyRoot: comfyRoot || comfyDir });
+    if (owner) {
+        const fromSettings = desktopSettingsRoots({ settings, dir });
+        if (fromSettings.length) {
+            return {
+                dir,
+                source: "desktop-settings",
+                reason: "Comfy Desktop 设置里的 modelsDirs",
+                roots: fromSettings.map((entry) => path.resolve(entry)),
+                desktopInstance: owner,
+            };
+        }
+        const fromYaml = desktopModelRoots({ appSupportDir, dir, instanceId: owner.id || "" });
+        if (fromYaml.roots.length) {
+            return {
+                dir,
+                source: "desktop-yaml",
+                reason: "Comfy Desktop 生成的 instance-model-paths 映射（只读）",
+                roots: fromYaml.roots.map((entry) => path.resolve(entry)),
+                files: fromYaml.files,
+                desktopInstance: owner,
+            };
+        }
     }
     const base = comfyRoot || comfyDir;
     if (base) {
-        return { dir, source: "comfy-models", reason: "<ComfyUI>/models 兜底", roots: keys.map((key) => path.join(path.resolve(base), "models", key)) };
+        return {
+            dir,
+            source: "comfy-models",
+            reason: owner ? "<ComfyUI>/models 兜底（Desktop 没有声明这个类别）" : "执行端目录不归 Comfy Desktop 管，用 <ComfyUI>/models",
+            roots: keys.map((key) => path.join(path.resolve(base), "models", key)),
+        };
     }
     return empty("unresolved", "没有可用的本机实例目录：无法定位模型根。");
 }
