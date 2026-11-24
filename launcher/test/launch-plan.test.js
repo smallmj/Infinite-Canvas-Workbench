@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { browseHostFor, comfyInstallInfo, comfyPortCandidates, compareRuntimeVersions, createCanvasServer, ensureAssistantRuntime, isLoopbackHost, listenCanvasServer, normalizeHost, probeAnyComfy, requestGatewayShutdown, resolveLaunchPlan, runtimeGatewayForRequest } from "../start.mjs";
+import { browseHostFor, comfyInstallInfo, comfyPortCandidates, compareRuntimeVersions, createCanvasServer, driveScanEnabled, ensureAssistantRuntime, findComfyInstall, isLoopbackHost, listenCanvasServer, normalizeHost, probeAnyComfy, requestGatewayShutdown, resolveLaunchPlan, runtimeGatewayForRequest } from "../start.mjs";
 
 // 下面几个用例断言的是 Windows 启动布局（.exe / .bat / 内嵌 python.exe）。
 // mac 布局由 #3 接管；非 win32 平台显式跳过，Windows 侧断言一个字都不放松。
@@ -458,4 +458,124 @@ test("canvas server serves per-request config.js without caching", async () => {
     await new Promise((resolve) => server.close(resolve));
     await fsp.rm(dist, { recursive: true, force: true });
   }
+});
+
+/* ---------------------------------------------- mac 启动布局（#3 新增） */
+
+// 这组断言 mac 布局（venv 的 bin/python3 + main.py）。Windows 上没有 bin/python3，
+// 所以非 darwin 平台跳过；Windows 布局用例照旧在 win32 上跑，一个都不放松。
+const macLayoutOnly = process.platform === "darwin"
+    ? false
+    : "mac 启动布局断言；非 darwin 平台跳过";
+
+test("mac venv layout launches bin/python3 with main.py", { skip: macLayoutOnly }, async () => {
+  const dir = await fake({ "ComfyUI/main.py": "", ".venv/bin/python3": "" });
+  try {
+    const info = comfyInstallInfo(dir);
+    assert.ok(info, "mac venv layout should be recognized");
+    const plan = resolveLaunchPlan(info);
+    assert.equal(plan.kind, "python");
+    assert.match(plan.file.replaceAll("\\", "/"), /\.venv\/bin\/python3$/);
+    assert.match(plan.mainPy.replaceAll("\\", "/"), /ComfyUI\/main\.py$/);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 真实机器形态：官方 ComfyUI Desktop 装在 ~/ComfyUI-Installs/ComfyUI，
+// 本体在 ComfyUI/ComfyUI/main.py，解释器是 ComfyUI/ComfyUI/.venv/bin/python3
+// （软链到 standalone-env/bin/python3）。判定只看目录里有什么，不含绝对路径。
+test("desktop install on mac resolves the instance venv beside main.py", { skip: macLayoutOnly }, async () => {
+  const root = await fake({
+    "ComfyUI/main.py": "",
+    "ComfyUI/.venv/bin/python3": "",
+    "standalone-env/bin/python3": "",
+    "manifest.json": "{}",
+  });
+  try {
+    const info = comfyInstallInfo(root);
+    assert.ok(info, "desktop mac install should be recognized");
+    const plan = resolveLaunchPlan(info);
+    assert.equal(plan.kind, "python", "desktop GUI 不参与：mac 上用 venv 跑 main.py");
+    assert.equal(plan.file, path.join(root, "ComfyUI", ".venv", "bin", "python3"));
+    assert.equal(plan.mainPy, path.join(root, "ComfyUI", "main.py"));
+    assert.equal(plan.cwd, root);
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("mac accepts bin/python when the venv has no python3", { skip: macLayoutOnly }, async () => {
+  const dir = await fake({ "ComfyUI/main.py": "", "venv/bin/python": "" });
+  try {
+    const info = comfyInstallInfo(dir);
+    const plan = resolveLaunchPlan(info);
+    assert.equal(plan.kind, "python");
+    assert.match(plan.file.replaceAll("\\", "/"), /venv\/bin\/python$/);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mac never plans to launch the Desktop GUI", { skip: macLayoutOnly }, async () => {
+  // 票面要求：拉起必须无窗口，不启动 Desktop 的 GUI。所以 .app 不进入启动计划，
+  // 即使它就在安装目录里。
+  const dir = await fake({
+    "ComfyUI.app/Contents/Info.plist": "",
+    "ComfyUI/main.py": "",
+    "ComfyUI/.venv/bin/python3": "",
+  });
+  try {
+    const info = comfyInstallInfo(dir);
+    assert.equal(info.electronExe, "");
+    assert.notEqual(resolveLaunchPlan(info).kind, "desktop");
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mac finds a sibling venv and standalone-env interpreters", { skip: macLayoutOnly }, async () => {
+  const venv = await fake({ "ComfyUI/main.py": "", "ComfyUI/venv/bin/python3": "" });
+  const standalone = await fake({ "ComfyUI/main.py": "", "standalone-env/bin/python3": "" });
+  try {
+    assert.match(
+      comfyInstallInfo(venv).pythonExe.replaceAll("\\", "/"),
+      /ComfyUI\/venv\/bin\/python3$/,
+      "venv 与 main.py 同级",
+    );
+    assert.match(
+      comfyInstallInfo(standalone).pythonExe.replaceAll("\\", "/"),
+      /standalone-env\/bin\/python3$/,
+      "Desktop 的 standalone-env 在安装根",
+    );
+  } finally {
+    for (const dir of [venv, standalone]) await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mac finds a Desktop install under ~/ComfyUI-Installs", { skip: macLayoutOnly }, async () => {
+  const home = await fake({
+    "ComfyUI-Installs/ComfyUI/ComfyUI/main.py": "",
+    "ComfyUI-Installs/ComfyUI/ComfyUI/.venv/bin/python3": "",
+    "ComfyUI-Installs/ComfyUI/standalone-env/bin/python3": "",
+    // 干扰项：另一个目录里只有一个空 models 文件夹，不该被当成安装。
+    "ComfyUI-Shared/models/checkpoints/.keep": "",
+  });
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const info = findComfyInstall({ comfyDir: "" });
+    assert.ok(info, "should discover the Desktop install");
+    assert.equal(info.mainPy, path.join(home, "ComfyUI-Installs", "ComfyUI", "ComfyUI", "main.py"));
+    assert.equal(resolveLaunchPlan(info).kind, "python");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("mac does not scan the filesystem root for ComfyUI", { skip: macLayoutOnly }, async () => {
+  // Windows 会扫同盘顶层目录；mac 上那是整个 /，既慢又会撞到系统目录。
+  assert.equal(driveScanEnabled(), false);
 });
