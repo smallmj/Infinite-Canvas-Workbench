@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-import { deepClone, isPlainObject, nowIso, readJsonFile, slugify, truncate, writeJsonAtomic } from "./util.js";
+import { deepClone, fileBaseName, isPlainObject, nowIso, readJsonFile, slugify, truncate, writeJsonAtomic } from "./util.js";
 import { baseModelDefault, decorateEntry, findUnetLoader, listBaseModels, listModelDescriptors, resolveBaseModelFile, resolveBaseModelVariant } from "./base-models.js";
 
 const REGISTRY_FILE = "registry.json";
@@ -424,8 +424,8 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
         if (variant) return { entry: decorateEntry(direct, variant, loaderOptions), variant };
       }
       if (config && matchedDefault && matchedDefault !== defaultFile) {
-        const variant = listBaseModels(direct, loaderOptions).find((item) => path.basename(item.file).toLowerCase() === path.basename(matchedDefault).toLowerCase());
-        return { entry: decorateEntry(direct, variant || { file: matchedDefault, label: path.basename(matchedDefault), id: "" }, loaderOptions), variant: variant || null };
+        const variant = listBaseModels(direct, loaderOptions).find((item) => fileBaseName(item.file).toLowerCase() === fileBaseName(matchedDefault).toLowerCase());
+        return { entry: decorateEntry(direct, variant || { file: matchedDefault, label: fileBaseName(matchedDefault), id: "" }, loaderOptions), variant: variant || null };
       }
       return { entry: decorateWithMainModel(direct, null, loaderOptions), variant: null };
     }

@@ -9,6 +9,7 @@ import {
   imageInputCapacity,
   listBaseModels,
   listModelDescriptors,
+  resolveBaseModelFile,
   resolveBaseModelVariant,
 } from "../src/base-models.js";
 import { createRegistry } from "../src/registry.js";
@@ -45,6 +46,23 @@ test("listBaseModels filters loader options and keeps stable slugs", () => {
       ["z-image-bf16", "z_image_bf16.safetensors"],
     ]
   );
+});
+
+test("windows-style subdirectory names resolve by file name on any platform", () => {
+  // 执行端可能是 Windows：ComfyUI 的 loader 列表把子目录写成反斜杠（Krea2\\a.safetensors）。
+  // mac 外壳收到这种名字时也必须按「文件名」认出底模，否则连 Windows 执行端时永远显示缺模型。
+  const krea = { ...entry, baseModels: { ...entry.baseModels, filter: "krea2" } };
+  const options = { UNETLoader: ["Krea2\\a.safetensors", "diffusion_models\\Krea2\\b_int8.safetensors"] };
+  // 工作流里存的是正斜杠形式，两种分隔符指同一个文件。
+  assert.equal(resolveBaseModelFile(krea, options, "Krea2/a.safetensors"), "Krea2\\a.safetensors");
+  assert.equal(resolveBaseModelFile(krea, options, "diffusion_models/Krea2/b_int8.safetensors"), "diffusion_models\\Krea2\\b_int8.safetensors");
+  // 大小写不同也认（ComfyUI 的列表来自 Windows 文件系统，大小写不敏感）。
+  assert.equal(resolveBaseModelFile(krea, options, "krea2\\A.SAFETENSORS"), "Krea2\\a.safetensors");
+  // 不带子目录的纯文件名同样能命中唯一同名文件。
+  assert.equal(resolveBaseModelFile(krea, options, "a.safetensors"), "Krea2\\a.safetensors");
+  assert.equal(resolveBaseModelFile(krea, options, "missing.safetensors"), "");
+  const listed = listBaseModels(krea, options).map((item) => item.file);
+  assert.deepEqual(listed, ["Krea2\\a.safetensors", "diffusion_models\\Krea2\\b_int8.safetensors"]);
 });
 
 test("base models ignore non-UNet folders and collapse duplicate filenames from multiple roots", () => {
