@@ -10,6 +10,12 @@ import test from "node:test";
 
 import { browseHostFor, comfyInstallInfo, comfyPortCandidates, compareRuntimeVersions, createCanvasServer, ensureAssistantRuntime, isLoopbackHost, listenCanvasServer, normalizeHost, probeAnyComfy, requestGatewayShutdown, resolveLaunchPlan, runtimeGatewayForRequest } from "../start.mjs";
 
+// 下面几个用例断言的是 Windows 启动布局（.exe / .bat / 内嵌 python.exe）。
+// mac 布局由 #3 接管；非 win32 平台显式跳过，Windows 侧断言一个字都不放松。
+const windowsLayoutOnly = process.platform === "win32"
+    ? false
+    : "Windows 启动布局断言；mac 布局由 #3 接管，非 win32 平台跳过";
+
 async function fake(files) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "launch-plan-"));
   for (const [rel, content] of Object.entries(files)) {
@@ -20,7 +26,7 @@ async function fake(files) {
   return root;
 }
 
-test("desktop install launches the Electron exe", async () => {
+test("desktop install launches the Electron exe", { skip: windowsLayoutOnly }, async () => {
   const dir = await fake({ "ComfyUI.exe": "", "resources/ComfyUI/main.py": "" });
   try {
     const info = comfyInstallInfo(dir);
@@ -33,7 +39,7 @@ test("desktop install launches the Electron exe", async () => {
   }
 });
 
-test("portable or integrated package launches python main.py directly", async () => {
+test("portable or integrated package launches python main.py directly", { skip: windowsLayoutOnly }, async () => {
   const dir = await fake({ "python_embeded/python.exe": "", "ComfyUI/main.py": "" });
   try {
     const info = comfyInstallInfo(dir);
@@ -46,7 +52,7 @@ test("portable or integrated package launches python main.py directly", async ()
   }
 });
 
-test("falls back to a vendor bat, including oddly named ones that call main.py", async () => {
+test("falls back to a vendor bat, including oddly named ones that call main.py", { skip: windowsLayoutOnly }, async () => {
   const official = await fake({ "run_nvidia_gpu.bat": "python ComfyUI\main.py --listen 127.0.0.1" });
   const odd = await fake({ "ComfyUI/main.py": "", "整合包启动.bat": "python ComfyUI\main.py" });
   const unnamed = await fake({ "ComfyUI/main.py": "", "go.bat": "python ComfyUI\main.py" });
@@ -91,7 +97,7 @@ test("dynamic probing finds ComfyUI on a non-standard port", async () => {
   }
 });
 
-test("finds the python bundled under an integration package's env/python directory", async () => {
+test("finds the python bundled under an integration package's env/python directory", { skip: windowsLayoutOnly }, async () => {
   const dir = await fake({ "ComfyUI/main.py": "", "env/python/python.exe": "" });
   try {
     const info = comfyInstallInfo(dir);

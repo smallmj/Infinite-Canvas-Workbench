@@ -1,0 +1,52 @@
+name: CI
+
+# 双平台 CI 基线：启动器 / 网关 / 画布三套测试各自一个 step，失败日志一眼可分。
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # 一个平台挂掉不取消另一个，两边的结果都还能看。
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    defaults:
+      run:
+        # 统一的 bash 才能让 `node --test test/*.test.js` 里的 glob 在 Windows 上也展开。
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: 准备 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 安装 bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: 安装网关依赖
+        working-directory: comfyui-gateway
+        run: npm ci --no-audit --no-fund
+      - name: 安装画布依赖
+        working-directory: infinite-canvas/web
+        # package.json 的 antd 6 与 pro-components 声明的 antd 5 peer 冲突，只能按旧式解析装。
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+      - name: 测试 · 启动器启动计划
+        working-directory: launcher
+        run: node --test test/*.test.js
+      - name: 测试 · 网关 HTTP 契约
+        if: ${{ !cancelled() }}
+        working-directory: comfyui-gateway
+        # 超时与 docs/ARCHITECTURE.md §11 记录的本地命令一致，避免 Windows 上挂死。
+        run: node --test --test-timeout=120000 test/*.test.js
+      - name: 测试 · 画布纯函数
+        if: ${{ !cancelled() }}
+        working-directory: infinite-canvas/web
+        run: bun test
