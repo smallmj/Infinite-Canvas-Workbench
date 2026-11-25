@@ -248,6 +248,43 @@ export function desktopModelRoots({ appSupportDir = "", dir = "", instanceId = "
     return { roots, basePaths, files };
 }
 
+/**
+ * 该实例原本是用什么参数启动的 —— 只从 Desktop 自己的只读配置里推。
+ *
+ * 为什么需要它：我们 `spawn` 时只传 `--port`/`--listen`，而 Desktop 自己起的实例
+ * 还带着 `--extra-model-paths-config <它自己的 yaml>`。少了这一条，同一个安装目录会
+ * 起出两个行为不同的实例：Desktop 那个扫共享库，我们起的那个只扫安装目录。
+ * 于是「模型根解析说的目录」与「实例实际在扫的目录」分成两处，权重装进哪边都有
+ * 一半场景看不见（#7 实测、#14 要修的正是这个）。
+ *
+ * 这里只**读** Desktop 的配置，绝不写：`settings.json`、`installations.json`、
+ * `instance-model-paths/*.yaml` 全部保持原样（yaml 首行就写着「不要手改」）。
+ *
+ * 返回值 `matched: false` 表示这个 comfyRoot 不归 Desktop 管——那种情况下
+ * 一个参数都不能塞，否则就是把别人的实例改到 Desktop 的模型库上。
+ */
+export function desktopInstanceLaunchArgs({ appSupportDir = "", comfyRoot = "", comfyDir = "" } = {}) {
+    const root = comfyRoot || comfyDir;
+    if (!appSupportDir || !root) {
+        return { matched: false, reason: "没有 Desktop 应用目录或实例目录", args: [], yamlFile: "", inputDir: "", outputDir: "" };
+    }
+    const owner = desktopInstanceFor({ appSupportDir, comfyRoot: root });
+    if (!owner) {
+        return { matched: false, reason: "该实例不归 Comfy Desktop 管", args: [], yamlFile: "", inputDir: "", outputDir: "" };
+    }
+    const settings = readDesktopSettings(path.join(appSupportDir, "settings.json"));
+    // yaml 只在它**确实是这个实例的那份**、并且文件存在时才带上。
+    // 编一个不存在的路径会让 ComfyUI 启动时直接失败——那是把「装错目录」换成「起不来」。
+    const yamlFile = owner.yamlFile && isFileAt(owner.yamlFile) ? owner.yamlFile : "";
+    const inputDir = settings && typeof settings.inputDir === "string" ? settings.inputDir.trim() : "";
+    const outputDir = settings && typeof settings.outputDir === "string" ? settings.outputDir.trim() : "";
+    const args = [];
+    if (yamlFile) args.push("--extra-model-paths-config", yamlFile);
+    if (inputDir) args.push("--input-directory", inputDir);
+    if (outputDir) args.push("--output-directory", outputDir);
+    return { matched: true, reason: "", args, yamlFile, inputDir, outputDir };
+}
+
 function desktopSettingsRoots({ settings, dir = "" } = {}) {
     if (!settings || !dir) return [];
     const dirs = Array.isArray(settings.modelsDirs) ? settings.modelsDirs : [];
@@ -300,38 +337,99 @@ export function resolveModelRootPlan({
     if (explicit.length) {
         return { dir, source: "explicit", reason: "用户在设置里显式指定了模型根", roots: [...new Set(explicit.map((entry) => path.resolve(entry)))] };
     }
+    // 执行端此刻**真正在扫**的目录。它是实时事实，而 Desktop 的声明只是一份意图；
+    // 两者对不上时，声明不能当成落点用——否则权重会装进一个谁都不看的目录。
+    const liveRoots = [...new Set(
+        keys
+            .flatMap((key) => (Array.isArray(folderPaths?.[key]) ? folderPaths[key] : []))
+            .filter((entry) => typeof entry === "string" && entry.trim())
+            .map((entry) => path.resolve(entry)),
+    )];
     const settings =
         desktopSettings ||
         readDesktopSettings(desktopSettingsFile || (appSupportDir ? path.join(appSupportDir, "settings.json") : ""));
     // Desktop 的模型根只对**它自己管的那个实例**成立。执行端目录不归 Desktop 管时，
     // 采信它的共享库就是把权重写进别人的目录——宁可退回 <comfyDir>/models。
     const owner = desktopInstanceFor({ appSupportDir, comfyRoot: comfyRoot || comfyDir });
+
+    /**
+     * 声明与实时事实对账。
+     *
+     * `liveRoots` 为空表示执行端没上报（老版本没有 /internal/folder_paths，或还没扫描）：
+     * 没有证据能反驳声明，照用它，但把 `consistent` 记成 `null`（未校验）而不是 `true`。
+     */
+    const agree = (declaredRoots) => {
+        if (!liveRoots.length) return { consistent: null, roots: declaredRoots };
+        const live = new Set(liveRoots.map((entry) => entry.toLowerCase()));
+        const agreed = declaredRoots.filter((entry) => live.has(entry.toLowerCase()));
+        if (agreed.length) return { consistent: true, roots: agreed };
+        return {
+            consistent: false,
+            roots: [],
+            reason:
+                `模型根不一致：Desktop 声明「${dir}」在 ${declaredRoots.join("、")}，` +
+                `而这个执行端实际在扫 ${liveRoots.join("、")}。` +
+                "为避免把权重装进一个谁都看不见的目录，本次不安装；请让工作台以该实例自己的参数拉起它（或改用它实际在扫的那个目录）。",
+            declaredRoots,
+            liveRoots,
+        };
+    };
+
     if (owner) {
-        const fromSettings = desktopSettingsRoots({ settings, dir });
+        const fromSettings = desktopSettingsRoots({ settings, dir }).map((entry) => path.resolve(entry));
         if (fromSettings.length) {
+            const checked = agree(fromSettings);
+            if (checked.consistent === false) {
+                return {
+                    dir,
+                    source: "desktop-mismatch",
+                    reason: checked.reason,
+                    roots: [],
+                    consistent: false,
+                    declaredRoots: checked.declaredRoots,
+                    liveRoots: checked.liveRoots,
+                    desktopInstance: owner,
+                };
+            }
             return {
                 dir,
                 source: "desktop-settings",
                 reason: "Comfy Desktop 设置里的 modelsDirs",
-                roots: fromSettings.map((entry) => path.resolve(entry)),
+                roots: checked.roots,
+                consistent: checked.consistent,
                 desktopInstance: owner,
             };
         }
         const fromYaml = desktopModelRoots({ appSupportDir, dir, instanceId: owner.id || "" });
         if (fromYaml.roots.length) {
+            const declared = fromYaml.roots.map((entry) => path.resolve(entry));
+            const checked = agree(declared);
+            if (checked.consistent === false) {
+                return {
+                    dir,
+                    source: "desktop-mismatch",
+                    reason: checked.reason,
+                    roots: [],
+                    consistent: false,
+                    declaredRoots: checked.declaredRoots,
+                    liveRoots: checked.liveRoots,
+                    files: fromYaml.files,
+                    desktopInstance: owner,
+                };
+            }
             return {
                 dir,
                 source: "desktop-yaml",
                 reason: "Comfy Desktop 生成的 instance-model-paths 映射（只读）",
-                roots: fromYaml.roots.map((entry) => path.resolve(entry)),
+                roots: checked.roots,
+                consistent: checked.consistent,
                 files: fromYaml.files,
                 desktopInstance: owner,
             };
         }
     }
-    const live = keys.flatMap((key) => (Array.isArray(folderPaths?.[key]) ? folderPaths[key] : [])).filter((entry) => typeof entry === "string" && entry.trim());
-    if (live.length) {
-        return { dir, source: "folder-paths", reason: "执行端自己上报的 folder paths", roots: [...new Set(live.map((entry) => path.resolve(entry)))] };
+    if (liveRoots.length) {
+        return { dir, source: "folder-paths", reason: "执行端自己上报的 folder paths", roots: liveRoots };
     }
     const base = comfyRoot || comfyDir;
     if (base) {
