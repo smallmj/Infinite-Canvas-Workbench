@@ -50,6 +50,7 @@ import { resolveYue2Precision, runYue2ComfySong, synthesizeSpeech, synthesizeSpe
 import { autoSongDuration, buildSongStyle, lyricsDurationIssue } from "./audio-engine.js";
 import { createWorkflowVisibilityStore } from "./workflow-visibility.js";
 import { buildScene3dPrompt, evaluateScene3dMetrics, placeSource, prepareSeamAssets, resolveScene3dPython, scene3dScriptPath, SCENE3D_PANO_ID, SCENE3D_SEAM_ID, stitchPanorama } from "./scene3d.js";
+import { normalizeBackend } from "./platform-availability.js";
 import { workflowAvailabilityProblem } from "./workflow-availability.js";
 import { alignH3Frames, alignViggleFramesUp, capH3ReferenceFrames, framesFromSeconds, extFromMime, jsonError, nowIso, parseSize, randomId, safeFileName, sleep, VIGGLE_MAX_FRAMES, VIGGLE_MIN_FRAMES } from "./util.js";
 
@@ -488,6 +489,14 @@ function diagnosticProblems(problems = [], limit = 20) {
       candidates: Array.isArray(problem?.candidates)
         ? problem.candidates.slice(0, 10).map(sanitizeModelValue)
         : undefined,
+      // 平台缺口要能被机读区分：子因（backend / memory）与声明本身。
+      // 这些标识符都是注册表里的枚举与设备类型，不含路径或权重名。
+      code: problem?.code ? String(problem.code) : undefined,
+      requiresBackend: problem?.requiresBackend ? String(problem.requiresBackend) : undefined,
+      actualBackend: problem?.actualBackend ? String(problem.actualBackend) : undefined,
+      actualBackends: Array.isArray(problem?.actualBackends) ? problem.actualBackends.map(String) : undefined,
+      minMemoryGb: Number.isFinite(Number(problem?.minMemoryGb)) && problem?.minMemoryGb !== null ? Number(problem.minMemoryGb) : undefined,
+      actualMemoryGb: Number.isFinite(Number(problem?.actualMemoryGb)) && problem?.actualMemoryGb !== null ? Number(problem.actualMemoryGb) : undefined,
     }));
 }
 
@@ -559,6 +568,9 @@ function diagnosticWorkflow(entry, setup, status, { workflowVisibility } = {}) {
     type: entry.type,
     enabled: entry.hidden !== true && !workflowVisibility?.isHidden?.(entry.id),
     available: status?.available === true,
+    // 四态与下一步动作：资源缺口装得上，平台缺口换后端，两者不能混。
+    kind: status?.kind || null,
+    action: status?.action ?? null,
     stale: status?.stale === true,
     problems: diagnosticProblems(status?.problems),
     variants,
@@ -1726,15 +1738,22 @@ export async function createGatewayApp(overrides = {}) {
     const workflows = registry
       .list()
       .filter((entry) => entry.category === "upscale" && entry.type === "image")
-      .map((entry) => ({
-        id: entry.id,
-        name: entry.name,
-        label: entry.label || entry.name,
-        description: entry.description || "",
-        available: setup.isAvailable(entry.id),
-        problems: setup.workflowStatus(entry.id).problems || [],
-        parameters: enrichParameters(entry.parameters),
-      }));
+      .map((entry) => {
+        const status = setup.workflowStatus(entry.id) || {};
+        return {
+          id: entry.id,
+          name: entry.name,
+          label: entry.label || entry.name,
+          description: entry.description || "",
+          available: setup.isAvailable(entry.id),
+          // 放大工具与模型列表用同一套四态：平台缺口不能被当成「去装点东西」。
+          kind: status.kind || null,
+          action: status.action ?? null,
+          requiresBackend: normalizeBackend(entry.requiresBackend),
+          problems: status.problems || [],
+          parameters: enrichParameters(entry.parameters),
+        };
+      });
     res.json({ workflows });
   });
 

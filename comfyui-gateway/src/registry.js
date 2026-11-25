@@ -345,6 +345,10 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
       defaultTier: entry.defaultTier || null,
       baseModels: entry.baseModels || null,
       lora: entry.lora || null,
+      // 平台声明（ADR 0002）是公开字段：画布与决策链都要看到「这条工作流要什么执行端」。
+      // 只表达需求，不表达「你能不能跑」——后者由 setup 对账执行端事实得出。
+      requiresBackend: entry.requiresBackend || null,
+      minMemoryGb: Number.isFinite(Number(entry.minMemoryGb)) && entry.minMemoryGb !== null ? Number(entry.minMemoryGb) : null,
       variantModes: entry.variants ? Object.keys(entry.variants) : [],
       variantLabels: entry.variantLabels || {},
       tiers: entry.tiers
