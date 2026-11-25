@@ -231,6 +231,7 @@ const RESOURCE_WRITES = [
 ];
 const CONTROL_WRITES = [
     /^\/api\/system\/restart-comfy$/,
+    /^\/api\/system\/takeover-comfy$/,
     /^\/api\/setup\/pick-directory$/,
 ];
 

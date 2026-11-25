@@ -196,3 +196,29 @@ test("remote mode refuses to restart at all", async () => {
         assert.match(JSON.stringify(data), /远端/);
     });
 });
+
+test("takeover requires an explicit confirmation before touching the user's process", async () => {
+    const restartCalls = [];
+    await withGateway({ launcher: { ownedProcess: false, restartCalls }, connection: { comfyConnectionMode: "adopt" } }, async ({ baseUrl }) => {
+        // 没有 confirm：直接拒，且不去碰启动器的接管口。
+        const { response, data } = await jsonFetch(`${baseUrl}/api/system/takeover-comfy`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({}),
+        });
+        assert.equal(response.status, 400, JSON.stringify(data));
+        assert.match(JSON.stringify(data), /确认/);
+    });
+});
+
+test("takeover is refused in remote mode like every other control write", async () => {
+    await withGateway({ connection: { comfyConnectionMode: "remote" } }, async ({ baseUrl }) => {
+        const { response, data } = await jsonFetch(`${baseUrl}/api/system/takeover-comfy`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ confirm: true }),
+        });
+        assert.ok([403, 409].includes(response.status), JSON.stringify(data));
+        assert.match(JSON.stringify(data), /远端/);
+    });
+});
