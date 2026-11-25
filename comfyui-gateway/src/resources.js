@@ -2376,12 +2376,18 @@ export function createResourceManager({
      * 返回 { checked, ok, reason }。`checked: false` 表示没有可用的解释器，
      * 那不是通过——调用方必须如实告诉用户「无法复验」，而不是假装成功。
      */
-    async function importCheckNode(target, python) {
+    async function importCheckNode(target, python, executorRoot = "") {
         if (!python) return { checked: false, ok: false, reason: "没有可用的解释器，无法复验节点能否加载" };
-        // 与 ComfyUI 加载自定义节点的方式保持一致：把节点目录加进 sys.path，
-        // 以包的形式导入它（__init__.py 就是入口）。
+        // 与 ComfyUI 加载自定义节点的方式保持一致：
+        //   - 工作目录是执行端根目录（ComfyUI 自己就是从那里跑的）；
+        //   - 根目录在 sys.path 上，所以 `import comfy` / `import folder_paths`
+        //     这些顶层模块能解析到。
+        // 少了这一条，几乎每个真实节点都会被误判成「加载不了」并回滚。
         const script = [
             "import importlib.util, os, sys, traceback",
+            "root = sys.argv[2]",
+            "if root and root not in sys.path:",
+            "    sys.path.insert(0, root)",
             "target = sys.argv[1]",
             "name = os.path.basename(target.rstrip(os.sep))",
             "try:",
@@ -2396,8 +2402,8 @@ export function createResourceManager({
             "sys.exit(0)",
         ].join("\n");
         return await new Promise((resolve) => {
-            const child = spawn(python, ["-c", script, target], {
-                cwd: path.dirname(target),
+            const child = spawn(python, ["-c", script, target, executorRoot || ""], {
+                cwd: executorRoot || path.dirname(target),
                 env: { ...process.env, PYTHONIOENCODING: "utf-8" },
             });
             let output = "";
@@ -2446,7 +2452,7 @@ export function createResourceManager({
         jobItem.status = "verifying";
         jobItem.message = "正在复验节点能否加载…";
         updateJob(jobItem.job);
-        const check = await importCheckNode(target, python);
+        const check = await importCheckNode(target, python, comfyRoot());
         jobItem.importChecked = check.checked && check.ok;
         if (!check.checked) {
             // 没有解释器就说没有：不假装通过，也不因此回滚一个可能完全正常的节点。
