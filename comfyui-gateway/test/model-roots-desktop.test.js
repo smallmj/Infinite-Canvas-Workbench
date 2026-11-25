@@ -122,8 +122,29 @@ test("readDesktopSettings tolerates a BOM, a missing file and malformed JSON", a
     }
 });
 
-test("the executor's reported folder paths still outrank Desktop config", async () => {
+test("Desktop's declared root outranks the executor's reported folder paths", async () => {
+    // §6.1 的顺序是「用户显式 > Desktop settings > Desktop yaml > <comfyDir>/models」。
+    // 执行端上报的 folder paths 是实时事实，但 Desktop 的声明更具体：
+    // 它说明的是「这个实例的模型该放哪」，而不是「现在扫到了哪些目录」。
     const { appSupportDir, comfyRoot, home } = await makeDesktop({ settings: { modelsDirs: ["/desktop/models"] } });
+    try {
+        const plan = resolveModelRootPlan({
+            dir: "upscale_models",
+            appSupportDir,
+            comfyRoot,
+            folderPaths: { upscale_models: ["/live/upscale_models"] },
+        });
+        assert.equal(plan.source, "desktop-settings");
+        assert.deepEqual(plan.roots, [path.join("/desktop/models", "upscale_models")]);
+    } finally {
+        await fsp.rm(home, { recursive: true, force: true });
+    }
+});
+
+test("without any Desktop declaration, the executor's folder paths win over the blind fallback", async () => {
+    // Desktop 没声明这个类别时，执行端上报的实时目录次之；
+    // 它比 <comfyDir>/models 更硬——后者只是按结构猜的。
+    const { appSupportDir, comfyRoot, home } = await makeDesktop({ yaml: null });
     try {
         const plan = resolveModelRootPlan({
             dir: "upscale_models",

@@ -3010,6 +3010,9 @@ export function createResourceManager({
                 } catch (error) {
                     item.status = "error";
                     item.error = truncate(error.message || String(error), 500);
+                    // 可操作提示（怎么改权限、该换哪个目录）必须随错误一起到用户面前，
+                    // 否则「目录不可写」等于什么也没说。
+                    if (error.hint) item.hint = error.hint;
                     logger?.warn?.(`资源安装失败 ${item.id}: ${item.error}`);
                 } finally {
                     job.controllers.delete(item.id);
