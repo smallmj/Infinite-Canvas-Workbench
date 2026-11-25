@@ -400,7 +400,7 @@ function isVideoGraph(graph) {
 /* -------------------------------------------------------------------------- */
 
 /**
- * @param {{ port?: number, delayMs?: number, assetsDir?: string, quiet?: boolean, folderPaths?: object }} [options]
+ * @param {{ port?: number, delayMs?: number, assetsDir?: string, quiet?: boolean, folderPaths?: object, platform?: object }} [options]
  * @returns {{ server: http.Server, port: number, start: (port?: number) => Promise<number>, stop: () => Promise<void> }}
  */
 export function createMockComfyServer(options = {}) {
@@ -412,6 +412,9 @@ export function createMockComfyServer(options = {}) {
     // 扮演一个「确实在扫这些目录」的执行端：真实 ComfyUI 会把 extra_model_paths
     // 与目录映射后的绝对路径都列出来。契约用例靠它验「解析落点 == 实例在扫的目录」。
     folderPaths = {},
+    // 扮演执行端自己的硬件身份：契约用例靠它验「CUDA 执行端」与「MPS 执行端」两种对账。
+    // 不给时保持旧行为（cpu 假设备 + 按宿主 os 报），既有用例的不变部分不受影响。
+    platform = null,
   } = options;
 
   /** prompt_id -> { prompt, graph, isVideo, number, createdAt, completeAt, completed } */
@@ -543,21 +546,31 @@ export function createMockComfyServer(options = {}) {
 
       // Liveness / stats
       if (method === 'GET' && pathname === '/system_stats') {
-        json(res, 200, {
-          system: {
-            os: process.platform === 'win32' ? 'nt' : 'posix',
-            ram_total: 34359738368,
-            ram_free: 17179869184,
-            comfyui_version: 'mock',
-            python_version: '3.12.0 (mock)',
-            pytorch_version: '2.5.0+cu124 (mock)',
-            embedded_python: false,
-            argv: ['comfyui-mock.mjs'],
-          },
-          devices: [
-            { name: 'cpu (mock)', type: 'cpu', index: 0, vram_total: 0, vram_free: 0, torch_vram_total: 0, torch_vram_free: 0 },
-          ],
-        });
+        const system = {
+          os: process.platform === 'win32' ? 'nt' : 'posix',
+          ram_total: 34359738368,
+          ram_free: 17179869184,
+          comfyui_version: 'mock',
+          python_version: '3.12.0 (mock)',
+          pytorch_version: '2.5.0+cu124 (mock)',
+          embedded_python: false,
+          argv: ['comfyui-mock.mjs'],
+          ...(platform?.system || {}),
+        };
+        const devices = Array.isArray(platform?.devices)
+          ? platform.devices.map((device, index) => ({
+              name: device?.name || `${device?.type || 'cpu'} (mock)`,
+              type: device?.type || 'cpu',
+              index: Number.isFinite(Number(device?.index)) ? Number(device.index) : index,
+              vram_total: Number(device?.vram_total) || 0,
+              vram_free: Number(device?.vram_free ?? device?.vram_total) || 0,
+              torch_vram_total: 0,
+              torch_vram_free: 0,
+            }))
+          : [
+              { name: 'cpu (mock)', type: 'cpu', index: 0, vram_total: 0, vram_free: 0, torch_vram_total: 0, torch_vram_free: 0 },
+            ];
+        json(res, 200, { system, devices });
         return;
       }
 
