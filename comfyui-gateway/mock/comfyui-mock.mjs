@@ -400,7 +400,7 @@ function isVideoGraph(graph) {
 /* -------------------------------------------------------------------------- */
 
 /**
- * @param {{ port?: number, delayMs?: number, assetsDir?: string, quiet?: boolean }} [options]
+ * @param {{ port?: number, delayMs?: number, assetsDir?: string, quiet?: boolean, folderPaths?: object }} [options]
  * @returns {{ server: http.Server, port: number, start: (port?: number) => Promise<number>, stop: () => Promise<void> }}
  */
 export function createMockComfyServer(options = {}) {
@@ -409,6 +409,9 @@ export function createMockComfyServer(options = {}) {
     delayMs = DEFAULT_DELAY_MS,
     assetsDir = ASSETS_DIR,
     quiet = true,
+    // 扮演一个「确实在扫这些目录」的执行端：真实 ComfyUI 会把 extra_model_paths
+    // 与目录映射后的绝对路径都列出来。契约用例靠它验「解析落点 == 实例在扫的目录」。
+    folderPaths = {},
   } = options;
 
   /** prompt_id -> { prompt, graph, isVideo, number, createdAt, completeAt, completed } */
@@ -564,7 +567,7 @@ export function createMockComfyServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/internal/folder_paths') {
-        json(res, 200, {});
+        json(res, 200, folderPaths);
         return;
       }
 
