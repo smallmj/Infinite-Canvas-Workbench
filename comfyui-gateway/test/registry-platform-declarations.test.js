@@ -3,12 +3,17 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 
-import { normalizeBackend } from "../src/platform-availability.js";
+import { normalizeBackend, platformProblems } from "../src/platform-availability.js";
 
 const dir = path.resolve(import.meta.dirname, "..", "workflows");
+const resourcesDir = path.resolve(import.meta.dirname, "..", "resources");
 
 // CUDA-only 的依据必须能在工作流文件本身看到：这些 class_type 的实现依赖
 // TensorRT / sageattention / Triton，或随包的是 Windows PE 二进制。
+//
+// 但「工作流里有这个类」只是必要条件 —— 类本身还必须真的随包发出去，否则
+// 白名单就成了自我证明（#16：TESpeedQwenImage21 全仓库 0 命中，却被当成
+// CUDA 证据把 image-scene3d-seam 判成平台缺口）。见下面的产物用例。
 const CUDA_ONLY_CLASSES = [
   "MiniMaxH3TRTVAELoader",
   "MiniMaxH3MemoryEfficientSageAttentionPatch",
@@ -16,7 +21,6 @@ const CUDA_ONLY_CLASSES = [
   "SolAttnPatch",
   "TESpeedMiniMaxH3",
   "TESpeedMoss",
-  "TESpeedQwenImage21",
 ];
 
 async function readJson(file) {
@@ -87,4 +91,70 @@ test("the entropy-heavy but backend-agnostic workflows stay undeclared", async (
     if (!byId.has(id)) continue;
     assert.notEqual(byId.get(id).requiresBackend, "cuda", `${id} 不该被标成 cuda-only`);
   }
+});
+
+// ---- 白名单不许自证：每一个「CUDA-only 证据类」都必须真的随包发得出去 ----
+
+const ARCHIVE_EXTENSIONS = new Set([".zip", ".tar", ".tgz", ".gz", ".xz"]);
+
+async function readIfFile(entryPath) {
+  const stat = await fsp.stat(entryPath);
+  return stat.isDirectory() ? null : fsp.readFile(entryPath);
+}
+
+// 随包产物的两种存在形式：解压后的源码/二进制，与未解压的随包压缩包
+// （resources/nodes/*.zip 实际是 GNU tar，同样按原始字节找）。
+async function shippedBlobs() {
+  const blobs = [];
+  const walk = async (current) => {
+    for (const dirent of await fsp.readdir(current, { withFileTypes: true })) {
+      const target = path.join(current, dirent.name);
+      if (dirent.isDirectory()) {
+        await walk(target);
+        continue;
+      }
+      const ext = path.extname(dirent.name).toLowerCase();
+      // 只看实现产物与随包压缩包；图片/权重里的偶然字节不算证据。
+      if (ext !== ".py" && ext !== ".pyd" && !ARCHIVE_EXTENSIONS.has(ext)) continue;
+      blobs.push(await readIfFile(target));
+    }
+  };
+  await walk(resourcesDir);
+  return blobs;
+}
+
+function supportsClass(blobs, provides, className) {
+  if (provides.has(className)) return true;
+  const needle = Buffer.from(className, "utf8");
+  return blobs.some((blob) => blob && blob.includes(needle));
+}
+
+test("every class named as CUDA-only evidence is actually shipped in resources", async () => {
+  const index = await readJson(path.join("..", "resources", "index.json"));
+  const provides = new Set((index.resources || []).flatMap((resource) => resource.provides || []));
+  const blobs = await shippedBlobs();
+  assert.ok(blobs.length > 0, "随包产物为空，证据无从谈起");
+  const unshipped = CUDA_ONLY_CLASSES.filter((name) => !supportsClass(blobs, provides, name));
+  assert.deepEqual(
+    unshipped,
+    [],
+    `这些类被当成 CUDA-only 证据，但仓库里找不到任何实现产物（resources/nodes 的 pyd/py/压缩包、或 index.json 的 provides）：${unshipped.join(", ")}。` +
+      "证据必须来自随包产物，否则就是「白名单里写了它」自己证明自己。",
+  );
+});
+
+// #16 的回归点：这条工作流缺的是两个没装的节点（TaiYangH3ActivationChunk、
+// TESpeedQwenImage21），属于装得上就修得好的资源缺口。它曾在 MPS 上被判成
+// platform-gap，直接劝退 mac 用户 —— 用真实注册表数据钉住这个结论。
+test("the seam-repair workflow is a resource gap on MPS, not a platform gap", async () => {
+  const registry = await readJson("registry.json");
+  const entry = registry.workflows.find((item) => item.id === "image-scene3d-seam");
+  assert.ok(entry, "image-scene3d-seam 应该在注册表里");
+  const mpsRuntime = {
+    system: { os: "posix", ram_total: 68719476736 },
+    devices: [{ name: "mps (mock)", type: "mps", index: 0, vram_total: 68719476736 }],
+  };
+  assert.deepEqual(platformProblems(entry, mpsRuntime), [], "MPS 上不该因为后端类型报案：它缺的是没装的节点，不是 CUDA");
+  // 反向也钉住：它确实没有平台声明，而不是换了个说法继续声明。
+  assert.equal(normalizeBackend(entry.requiresBackend), "any");
 });
