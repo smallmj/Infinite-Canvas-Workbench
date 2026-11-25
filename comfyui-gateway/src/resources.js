@@ -3122,6 +3122,97 @@ export function createResourceManager({
 
     let activeJob = null;
 
+    /**
+     * 只读清单：不下载、不写盘，把「这次安装会做什么」先算出来给用户看。
+     *
+     * 这是运行任何安装前的必经一步——先看清要下哪些文件、从哪来、多大、
+     * 落到哪里、有没有 sha 校验，再决定是否落盘。体积是估算的最大值，
+     * 不是承诺值：来源顺序会变，但不会比它更大。
+     */
+    function plan({ ids = [], packs = [] } = {}) {
+        if (!index) throw new Error("资源索引尚未加载");
+        const selected = selectResources({ ids, packs });
+        const root = comfyRoot();
+        const entries = [];
+        const gaps = [];
+        let totalBytes = 0;
+        let shaCount = 0;
+        for (const resource of selected) {
+            const statusItem = resourceStatus(resource, root);
+            if (statusItem.status === "present") continue;
+            if (statusItem.status === "platform-gap") {
+                gaps.push({ id: resource.id, label: resource.label || resource.id, reason: statusItem.platformGap?.reason || "" });
+                continue;
+            }
+            const sources = (() => {
+                try {
+                    return installSources(resource, allowOverseas?.());
+                } catch (error) {
+                    // 清单阶段不抛错：把「这个资源下不了」作为一行展示，用户自己决定。
+                    return [];
+                }
+            })();
+            let target = "";
+            let targetError = "";
+            try {
+                target = targetPath(resource, root);
+            } catch (error) {
+                targetError = error.message;
+            }
+            const size = Number(resource.size) || 0;
+            totalBytes += size;
+            if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            entries.push({
+                id: resource.id,
+                label: resource.label || resource.id,
+                type: resource.type || "model",
+                target,
+                targetError,
+                size,
+                sha256: resource.sha256 || "",
+                shaVerified: Boolean(resource.sha256 || sources.some((source) => source.sha256)),
+                // 真实的候选顺序（已按国内源优先过滤）。
+                sources: sources.map((source) => ({
+                    url: source.url || "",
+                    label: source.label || "",
+                    kind: source.kind || "",
+                    host: (() => {
+                        try {
+                            return source.url ? new URL(source.url).hostname : "";
+                        } catch {
+                            return "";
+                        }
+                    })(),
+                    size: Number(source.size) || 0,
+                    sha256: String(source.sha256 || ""),
+                })),
+                sourceCount: sources.length,
+                blockedReason: sources.length ? "" : targetError || "没有可用的下载源（只剩国外源，或索引未配置）",
+            });
+        }
+        const writableRoots = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        return {
+            ok: true,
+            root,
+            rootPlan: (() => {
+                try {
+                    return modelRootPlan("upscale_models");
+                } catch {
+                    return null;
+                }
+            })(),
+            entries,
+            platformGaps: gaps,
+            totalBytes,
+            totalLabel: totalBytes ? `${(totalBytes / 1024 ** 3).toFixed(2)} GB` : "0",
+            shaVerified: shaCount,
+            shaMissing: entries.length - shaCount,
+            targets: writableRoots,
+            allowOverseas: Boolean(allowOverseas?.()),
+            mode: connectionMode?.() || "",
+        };
+    }
+
     function install({ ids = [], packs = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
         // 取消仅表示不再开始新项；activeJob 必须保留到异步下载/解压/清理收尾完成。
@@ -3265,5 +3356,5 @@ export function createResourceManager({
         runtimeStatusCache.clear();
     }
 
-    return { init, status, refresh, install, setMainModel, setResourceReplacement, pickResourceReplacement, getJob, cancelJob, invalidate, runtimeProblemsFor, comfyRoot, comfyPython, indexPath };
+    return { init, status, refresh, plan, install, setMainModel, setResourceReplacement, pickResourceReplacement, getJob, cancelJob, invalidate, runtimeProblemsFor, comfyRoot, comfyPython, indexPath };
 }

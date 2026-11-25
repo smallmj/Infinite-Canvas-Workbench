@@ -1139,6 +1139,18 @@ export async function createGatewayApp(overrides = {}) {
     }
   });
 
+  // 只读清单：不落盘。用户先看清要下什么、多大、从哪来、落到哪，再决定。
+  app.post("/api/resources/plan", (req, res) => {
+    try {
+      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const packs = Array.isArray(req.body?.packs) ? req.body.packs : [];
+      if (!ids.length && !packs.length) throw new Error("请选择要安装的资源或功能包");
+      res.json({ ok: true, plan: resources.plan({ ids, packs }) });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: { message: error.message } });
+    }
+  });
+
   app.post("/api/resources/install", (req, res) => {
     try {
       const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
