@@ -61,6 +61,9 @@ export function loadConfig(overrides = {}) {
         : overrides.allowOverseasSources === true || overrides.allowOverseasSources === "1",
     mpsMemoryRatio: num(overrides.mpsMemoryRatio ?? process.env.MPS_MEMORY_RATIO, 0.6),
     comfyFrontendDir: String(overrides.comfyFrontendDir ?? process.env.COMFY_FRONTEND_DIR ?? "").trim(),
+    // Comfy Desktop 放置 settings.json / installations.json / instance-model-paths 的应用目录。
+    // 空串 = 按平台标准位置推（正常情况）；只在 Desktop 装在非标准位置时才需要显式给。
+    desktopSupportDir: String(overrides.desktopSupportDir ?? process.env.COMFY_DESKTOP_SUPPORT_DIR ?? "").trim(),
     comfyWorkflowsDir: String(overrides.comfyWorkflowsDir ?? process.env.COMFY_WORKFLOWS_DIR ?? "").trim(),
     scanOnStart: overrides.scanOnStart ?? process.env.SCAN_ON_START !== "0",
     watchWorkflows: overrides.watchWorkflows ?? process.env.WATCH_WORKFLOWS !== "0",
@@ -99,6 +102,9 @@ export function loadConfig(overrides = {}) {
     updateBranch: String(overrides.updateBranch ?? process.env.UPDATE_BRANCH ?? "main").trim(),
     updateFetchTimeoutMs: num(overrides.updateFetchTimeoutMs ?? process.env.UPDATE_FETCH_TIMEOUT_MS, 30000),
     updateApplyTimeoutMs: num(overrides.updateApplyTimeoutMs ?? process.env.UPDATE_APPLY_TIMEOUT_MS, 600000),
+    // 随包资源索引的位置。默认在网关目录下；打包/离线分发（mac 的 .app）里它可能被搬到别处，
+    // 与 resourcesIndexUrl 的远端索引是两件事：本地索引优先，远端只在本地缺失时兜底。
+    resourcesIndexPath: path.resolve(overrides.resourcesIndexPath ?? process.env.RESOURCES_INDEX_PATH ?? path.join(rootDir, "resources", "index.json")),
     resourcesIndexUrl: String(
         overrides.resourcesIndexUrl ??
             process.env.RESOURCES_INDEX_URL ??
