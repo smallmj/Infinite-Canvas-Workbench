@@ -89,6 +89,10 @@ export type WorkflowDependency = {
     id: string;
     label: string;
     available: boolean;
+    // 四态与下一步动作由网关判定：resource-gap 装得上，platform-gap 换后端。
+    kind?: string | null;
+    action?: string | null;
+    requiresBackend?: string | null;
     enabled?: boolean;
     modelVisible?: boolean;
     variantLabels?: Record<string, string>;

@@ -43,3 +43,49 @@ test("is a no-op only when setup exposes no status provider", () => {
   assert.equal(checking.code, "workflow_checking");
   assert.match(checking.message, /正在检查可用性/);
 });
+
+test("a platform gap tells the user to switch backend, not to install resources", () => {
+  const setup = {
+    workflowStatus: () => ({
+      available: false,
+      kind: "platform-gap",
+      problems: [{ type: "platform-gap", code: "backend", message: "该工作流需要 CUDA 执行端，当前执行端是 MPS" }],
+    }),
+  };
+  const problem = workflowAvailabilityProblem(setup, entry);
+  assert.equal(problem.code, "workflow_platform_gap");
+  assert.match(problem.message, /CUDA/);
+  // 两类缺口的动作不同：平台缺口绝不引导去资源中心。
+  assert.doesNotMatch(problem.message, /资源中心/);
+  assert.match(problem.message, /权重变体|执行端/);
+  assert.equal(problem.details.kind, "platform-gap");
+  assert.equal(problem.details.action, "switch-backend");
+});
+
+test("a resource gap keeps pointing at the resource center", () => {
+  const setup = {
+    workflowStatus: () => ({
+      available: false,
+      kind: "resource-gap",
+      problems: [{ type: "model", message: "缺少模型 UNETLoader.unet_name=x.safetensors" }],
+    }),
+  };
+  const problem = workflowAvailabilityProblem(setup, entry);
+  assert.equal(problem.code, "workflow_unavailable");
+  assert.match(problem.message, /资源中心/);
+  assert.equal(problem.details.kind, "resource-gap");
+});
+
+test("a restart-needed workflow says restart, and does not pretend a download helps", () => {
+  const setup = {
+    workflowStatus: () => ({
+      available: false,
+      kind: "restart-needed",
+      problems: [{ type: "restart", message: "模型已在本机，但 ComfyUI 尚未加载" }],
+    }),
+  };
+  const problem = workflowAvailabilityProblem(setup, entry);
+  assert.equal(problem.code, "workflow_restart_needed");
+  assert.match(problem.message, /重启/);
+  assert.doesNotMatch(problem.message, /资源中心/);
+});

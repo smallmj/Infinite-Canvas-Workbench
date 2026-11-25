@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { readImageMeta } from "@/lib/image-utils";
 import { requestUpscaleWorkflows, type UpscaleParameter, type UpscaleWorkflow } from "@/services/api/image";
+import { availabilityBadge } from "@/lib/canvas/platform-availability";
 import type { AiConfig } from "@/stores/use-config-store";
 
 export type CanvasSuperResolveParams = { workflowId: string; params: Record<string, unknown> };
@@ -159,7 +160,13 @@ export function CanvasNodeSuperResolveDialog({
             image &&
             (resolutionParameter ? resolution > shortEdge && resolution >= minResolution && resolution <= maxResolution : Boolean(selectedModel)),
     );
-    const workflowOptions = workflows.map((item) => ({ value: item.id, label: `${item.label}${item.available ? "" : ` (${t("canvas.superResolve.unavailable")})`}` }));
+    // 不可用的原因分两类：缺资源（去装）与平台缺口（换权重变体或换执行端），
+    // 下拉里就要能看出区别，不能一律显示「不可用」。
+    const workflowOptions = workflows.map((item) => {
+        const badge = availabilityBadge(item);
+        return { value: item.id, label: `${item.label}${item.available ? "" : ` (${badge.kind === "unknown" ? t("canvas.superResolve.unavailable") : badge.label})`}` };
+    });
+    const selectedBadge = workflow ? availabilityBadge(workflow) : null;
 
     const confirm = () => {
         if (!workflow || !canRun) return;
@@ -195,8 +202,12 @@ export function CanvasNodeSuperResolveDialog({
                                     onChange={(value) => setWorkflowId(value)}
                                     notFoundContent={t("canvas.superResolve.noWorkflow")}
                                 />
-                                {workflow && !workflow.available ? (
-                                    <div className="text-xs text-[#ef4444]">{workflow.problems?.[0]?.message || t("canvas.superResolve.unavailable")}</div>
+                                {workflow && !workflow.available && selectedBadge ? (
+                                    <div className={`text-xs ${selectedBadge.kind === "platform-gap" ? "text-[#b91c1c]" : "text-[#ef4444]"}`}>
+                                        <span className="font-medium">{selectedBadge.label}</span>
+                                        <span>：{workflow.problems?.[0]?.message || t("canvas.superResolve.unavailable")}</span>
+                                        {selectedBadge.actionLabel ? <span className="ml-1 opacity-80">（{selectedBadge.actionLabel}）</span> : null}
+                                    </div>
                                 ) : null}
                             </div>
                         ) : null}

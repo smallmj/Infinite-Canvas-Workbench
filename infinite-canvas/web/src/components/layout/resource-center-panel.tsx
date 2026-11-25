@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useResourceCapability } from "@/components/layout/use-resource-capability";
+import { availabilityBadge } from "@/lib/canvas/platform-availability";
 
 import {
     cancelResourceJob,
@@ -82,6 +83,8 @@ const copyByLocale = {
         workflowReady: "可用",
         workflowRestart: "待重启",
         workflowMismatch: "模型名未匹配",
+        workflowResourceGap: "缺资源",
+        workflowPlatformGap: "这台机器跑不了",
         workflowEnabled: "启用",
         workflowDisabled: "已屏蔽",
         canvasEntry: "画布入口",
@@ -192,6 +195,8 @@ const copyByLocale = {
         workflowReady: "Ready",
         workflowRestart: "Restart needed",
         workflowMismatch: "Model name not matched",
+        workflowResourceGap: "Missing resources",
+        workflowPlatformGap: "Not supported here",
         workflowEnabled: "Enabled",
         workflowDisabled: "Hidden",
         canvasEntry: "Canvas entry",
@@ -1021,16 +1026,24 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                             <div className="space-y-2">
                                                 {workflowDependencies.map((workflow, index) => {
                                                     const workflowExpanded = expandedWorkflows.has(workflow.id);
-                                                    const problemTypes = new Set((workflow.problems || []).map((problem) => problem.type));
-                                                    const restartOnly = problemTypes.size > 0 && [...problemTypes].every((type) => type === "node");
-                                                    const workflowTag = workflow.missing
-                                                        ? <Tag color="orange">{copy.missing} {workflow.missing}</Tag>
-                                                        : workflow.available
-                                                            ? <Tag color="green">{copy.workflowReady}</Tag>
-                                                            : restartOnly
-                                                                ? <Tag color="gold">{copy.workflowRestart}</Tag>
-                                                                : <Tag color="gold">{copy.workflowMismatch}</Tag>;
+                                                    // 四态徽章由网关判定：资源缺口指向安装，平台缺口指向换后端。
+                                                    const badge = availabilityBadge({ available: workflow.available, kind: workflow.kind, action: workflow.action, requiresBackend: workflow.requiresBackend, problems: workflow.problems });
+                                                    // 平台缺口优先于「缺 N」：后端不对时，装完也还是跑不了。
+                                                    const workflowTag =
+                                                        badge.kind === "platform-gap"
+                                                            ? <Tag color="red">{copy.workflowPlatformGap}{badge.requirement ? ` · ${badge.requirement}` : ""}</Tag>
+                                                            : workflow.missing
+                                                                ? <Tag color="orange">{copy.missing} {workflow.missing}</Tag>
+                                                                : badge.kind === "available"
+                                                                    ? <Tag color="green">{copy.workflowReady}</Tag>
+                                                                    : badge.kind === "restart-needed"
+                                                                        ? <Tag color="gold">{copy.workflowRestart}</Tag>
+                                                                        : badge.kind === "resource-gap"
+                                                                            ? <Tag color="orange">{copy.workflowResourceGap}</Tag>
+                                                                            : <Tag color="gold">{copy.workflowMismatch}</Tag>;
                                                     const problemText = workflow.problems.map((problem) => problem.message).filter(Boolean).join("；");
+                                                    // 平台缺口不提供「安装」入口：装了也跑不了，只给换后端的那句话。
+                                                    const platformGap = badge.kind === "platform-gap";
                                                     return (
                                                         <div
                                                             key={workflow.id}
@@ -1098,7 +1111,9 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                                                     {!workflow.available && problemText ? (
                                                                         <div className="mt-1 text-[10px] leading-4 text-amber-600 dark:text-amber-400">{problemText}</div>
                                                                     ) : null}
-                                                                    {workflow.installIds.length ? (
+                                                                    {platformGap ? (
+                                                                        <div className="mt-2 text-right text-[10px] font-medium text-rose-600 dark:text-rose-400">{badge.actionLabel}</div>
+                                                                    ) : workflow.installIds.length ? (
                                                                         <div className="mt-2 flex justify-end">
                                                                             <Button size="small" icon={<Download className="size-3.5" />} onClick={() => void startInstall({ ids: workflow.installIds })} disabled={installBlocked || Boolean(job && job.status === "running")}>
                                                                                 {copy.installWorkflow}

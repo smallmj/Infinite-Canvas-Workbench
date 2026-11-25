@@ -1770,6 +1770,10 @@ export function createResourceManager({
                     id: workflowId,
                     label: entry?.label || entry?.name || workflowId,
                     available: availability.available !== false,
+                    // 四态透到资源卡：平台缺口要把「安装」按钮换成「换后端」，两者不能共用一套动作。
+                    kind: availability.kind || null,
+                    action: availability.action ?? null,
+                    requiresBackend: entry?.requiresBackend || null,
                     enabled: !workflowVisibility?.isHidden?.(workflowId),
                     modelVisible: entry?.hidden !== true,
                     variantLabels: entry?.variantLabels || {},
