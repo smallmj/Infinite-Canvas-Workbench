@@ -8,3 +8,7 @@
 *.gif binary
 *.mp4 binary
 *.woff2 binary
+
+# server.js 在仓库里一直是 CRLF（Windows 时期提交的）。保留它的现状，
+# 避免一次无关的换行符改写把整份文件变成 4000+ 行的 diff。
+comfyui-gateway/src/server.js -text
