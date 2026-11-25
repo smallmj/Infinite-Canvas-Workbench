@@ -122,20 +122,35 @@ test("readDesktopSettings tolerates a BOM, a missing file and malformed JSON", a
     }
 });
 
-test("Desktop's declared root outranks the executor's reported folder paths", async () => {
-    // §6.1 的顺序是「用户显式 > Desktop settings > Desktop yaml > <comfyDir>/models」。
-    // 执行端上报的 folder paths 是实时事实，但 Desktop 的声明更具体：
-    // 它说明的是「这个实例的模型该放哪」，而不是「现在扫到了哪些目录」。
+test("Desktop's declared root is checked against the executor's reported folder paths", async () => {
+    // §6.1 的顺序是「用户显式 > Desktop settings > Desktop yaml > <comfyDir>/models」，
+    // 它决定**候选**；但落点还必须是这个实例真正在扫的目录（#14）。
+    //
+    // 声明与实时事实一致时照声明走；不一致时不能「按顺序命中就写」——
+    // 那正是 #7 实测到的现场：Desktop 声明共享库，执行端只扫安装目录，
+    // 权重写进共享库谁都不认。不一致由 desktop-mismatch 明确报出。
     const { appSupportDir, comfyRoot, home } = await makeDesktop({ settings: { modelsDirs: ["/desktop/models"] } });
     try {
-        const plan = resolveModelRootPlan({
+        const agreeing = resolveModelRootPlan({
+            dir: "upscale_models",
+            appSupportDir,
+            comfyRoot,
+            folderPaths: { upscale_models: [path.join("/desktop/models", "upscale_models")] },
+        });
+        assert.equal(agreeing.source, "desktop-settings");
+        assert.deepEqual(agreeing.roots, [path.join("/desktop/models", "upscale_models")]);
+        assert.equal(agreeing.consistent, true);
+
+        const contradicting = resolveModelRootPlan({
             dir: "upscale_models",
             appSupportDir,
             comfyRoot,
             folderPaths: { upscale_models: ["/live/upscale_models"] },
         });
-        assert.equal(plan.source, "desktop-settings");
-        assert.deepEqual(plan.roots, [path.join("/desktop/models", "upscale_models")]);
+        assert.equal(contradicting.source, "desktop-mismatch");
+        assert.deepEqual(contradicting.roots, []);
+        assert.equal(contradicting.consistent, false);
+        assert.match(contradicting.reason, /模型根不一致/);
     } finally {
         await fsp.rm(home, { recursive: true, force: true });
     }

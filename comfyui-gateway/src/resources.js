@@ -623,7 +623,7 @@ export function createResourceManager({
     // 节点装后 import 复验用的解释器：执行端自己的那个。空串表示解析不到。
     nodePython = null,
 } = {}) {
-    const indexPath = path.join(config.rootDir, "resources", "index.json");
+    const indexPath = config.resourcesIndexPath || path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
     const lockPath = path.join(config.dataDir, "resource-lock.json");
     const jobs = new Map();
@@ -699,7 +699,8 @@ export function createResourceManager({
 
     function desktopContext() {
         // Desktop 的配置只读：我们不写、不改、不迁移它的 settings.json 与 instance-model-paths。
-        const appSupportDir = desktopAppSupportDir();
+        // 位置默认按平台标准目录推；配了 desktopSupportDir 就以它为准（非标准安装）。
+        const appSupportDir = config.desktopSupportDir || desktopAppSupportDir();
         if (!appSupportDir) return null;
         const settingsFile = path.join(appSupportDir, "settings.json");
         return {
@@ -964,6 +965,10 @@ export function createResourceManager({
         }
         // 显式配置无效时不得从 folder_paths 或别的安装兜底写入。
         if (!root && String(config.comfyDir || "").trim()) throw new Error(`配置的 ComfyUI 目录无效：${config.comfyDir}（缺少 main.py / models / custom_nodes）`);
+        // 解析出的落点必须与这个实例**实际在扫**的目录一致（#14）。
+        // 不一致时按顺序硬写会把权重放进一个谁都看不见的目录，所以宁可在这里停下并说明。
+        const plan = modelRootPlan(dir, root);
+        if (plan.source === "desktop-mismatch") throw new Error(plan.reason);
         const writable = modelRoots(dir, root).find((entry) => isDir(entry) && canWrite(entry));
         if (writable) return path.join(writable, file);
         if (root) return path.join(root, "models", dir, file);
@@ -1910,6 +1915,28 @@ export function createResourceManager({
                 for (const dir of MODEL_DIRS) {
                     const roots = modelRoots(dir, root).filter(isDir);
                     if (roots.length) map[dir] = roots;
+                }
+                return map;
+            })(),
+            // 落点与「实例实际在扫的目录」是否一致，逐类别给出来（#14）。
+            // 不一致的类别不会给出任何落点（roots 为空），并在 reason 里写清两个目录，
+            // 这样界面能把「为什么这个类别装不了」直接说明白，而不是等安装时才失败。
+            rootPlans: (() => {
+                const map = {};
+                for (const dir of MODEL_DIRS) {
+                    try {
+                        const plan = modelRootPlan(dir, root);
+                        map[dir] = {
+                            source: plan.source,
+                            reason: plan.reason,
+                            roots: plan.roots,
+                            consistent: plan.consistent === undefined ? null : plan.consistent,
+                            declaredRoots: plan.declaredRoots || [],
+                            liveRoots: plan.liveRoots || [],
+                        };
+                    } catch (error) {
+                        map[dir] = { source: "unresolved", reason: error.message, roots: [], consistent: false, declaredRoots: [], liveRoots: [] };
+                    }
                 }
                 return map;
             })(),
@@ -3244,6 +3271,13 @@ export function createResourceManager({
                     reason: statusItem.platformGap?.reason || "当前平台不可用",
                 });
                 continue;
+            }
+            // 落点必须与这个实例实际在扫的目录一致（#14）。不一致时在**开任务之前**就拒绝：
+            // 否则用户会先看到一个「安装中」的任务，再看到它失败，而且失败发生在写入阶段。
+            if (String(resource.type || "model") === "model") {
+                const dir = targetParts(resource.target).dir;
+                const plan = modelRootPlan(dir, root);
+                if (plan.source === "desktop-mismatch") throw new Error(plan.reason);
             }
             // 索引可能来自旧远端或旧缓存：下载禁令按资源 ID 判定，不能依赖 downloadable 字段。
             if (isRetiredResourceId(resource.id) || resource.downloadable === false) {

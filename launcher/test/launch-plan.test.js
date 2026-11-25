@@ -674,3 +674,178 @@ test("the takeover action is a separate, opt-in control endpoint", async () => {
     const mainFlow = source.slice(source.indexOf("async function main()"));
     assert.ok(!mainFlow.includes("takeOverAndRestart(cfg"), "the startup path must never invoke takeover on its own");
 });
+
+/* -------------------------- 沿用该实例原本的启动参数（#14） */
+
+// Desktop 自己起的实例带着 `--extra-model-paths-config <它自己的 yaml>`，
+// 我们 spawn 时只传 --port/--listen 会起出**另一个**实例：它只扫安装目录下的 models。
+// 于是「模型根解析说的目录」与「实例实际在扫的目录」分成两处，权重装进哪边都有一半看不见。
+// 这组断言守的就是「spawn 出来的实例去扫 Desktop 的共享库」。
+test("a Desktop-owned instance keeps its own model-path mapping when we spawn it", async () => {
+  const { desktopLaunchArgsFor } = await import("../comfy-launch-args.mjs");
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "launch-args-"));
+  try {
+    const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    const installPath = path.join(home, "ComfyUI-Installs", "ComfyUI");
+    const comfyRoot = path.join(installPath, "ComfyUI");
+    await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.mkdir(comfyRoot, { recursive: true });
+    await fsp.writeFile(path.join(appSupport, "installations.json"), JSON.stringify([{ id: "inst-1", installPath }]), "utf8");
+    const yaml = path.join(appSupport, "instance-model-paths", "inst-1.yaml");
+    await fsp.writeFile(yaml, "comfy.desktop_0:\n  base_path: '/shared/models'\n", "utf8");
+    await fsp.writeFile(
+      path.join(appSupport, "settings.json"),
+      JSON.stringify({ modelsDirs: ["/shared/models"], inputDir: "/shared/in", outputDir: "/shared/out" }),
+      "utf8",
+    );
+    const derived = desktopLaunchArgsFor({ appSupportDir: appSupport, comfyRoot });
+    assert.equal(derived.matched, true);
+    assert.deepEqual(derived.args, [
+      "--extra-model-paths-config",
+      yaml,
+      "--input-directory",
+      "/shared/in",
+      "--output-directory",
+      "/shared/out",
+    ]);
+  } finally {
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("a ComfyUI that Desktop does not own gets no Desktop launch args", async () => {
+  const { desktopLaunchArgsFor } = await import("../comfy-launch-args.mjs");
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "launch-args-none-"));
+  const other = await fsp.mkdtemp(path.join(os.tmpdir(), "launch-args-other-"));
+  try {
+    const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.writeFile(
+      path.join(appSupport, "installations.json"),
+      JSON.stringify([{ id: "inst-1", installPath: path.join(home, "ComfyUI-Installs", "ComfyUI") }]),
+      "utf8",
+    );
+    // 别人的 ComfyUI：塞给它 Desktop 的参数就是把它的模型根改到别人的库里。
+    assert.deepEqual(desktopLaunchArgsFor({ appSupportDir: appSupport, comfyRoot: other }).args, []);
+  } finally {
+    await fsp.rm(other, { recursive: true, force: true });
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("the mapping file is only passed when it exists, never invented", async () => {
+  const { desktopLaunchArgsFor } = await import("../comfy-launch-args.mjs");
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "launch-args-noyaml-"));
+  try {
+    const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    const installPath = path.join(home, "ComfyUI-Installs", "ComfyUI");
+    await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.writeFile(path.join(appSupport, "installations.json"), JSON.stringify([{ id: "inst-1", installPath }]), "utf8");
+    await fsp.writeFile(path.join(appSupport, "settings.json"), JSON.stringify({ modelsDirs: ["/shared/models"] }), "utf8");
+    // 老版本 Desktop 只有 installations.json：编一个 yaml 路径会让 ComfyUI 起不来。
+    const derived = desktopLaunchArgsFor({ appSupportDir: appSupport, comfyRoot: installPath });
+    assert.equal(derived.matched, true);
+    assert.deepEqual(derived.args, []);
+    assert.equal(derived.yamlFile, "");
+  } finally {
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("desktopAppSupportDir derives the per-OS location instead of a hardcoded machine path", async () => {
+  const { desktopAppSupportDir } = await import("../comfy-launch-args.mjs");
+  assert.equal(
+    desktopAppSupportDir({ home: "/Users/someone", platform: "darwin" }),
+    path.join("/Users/someone", "Library", "Application Support", "Comfy Desktop"),
+  );
+  assert.equal(
+    desktopAppSupportDir({ home: "C:\\Users\\someone", platform: "win32", env: { APPDATA: "C:\\Users\\someone\\AppData\\Roaming" } }),
+    path.join("C:\\Users\\someone\\AppData\\Roaming", "Comfy Desktop"),
+  );
+  assert.equal(desktopAppSupportDir({ home: "", platform: "darwin", env: {} }), "");
+});
+
+test("spawn inherits the args by deriving the Desktop dir itself, not only when told", async () => {
+  // 这条守的是接线而不是逻辑：spawnComfy 在真实启动路径上**不会**传 appSupportDir
+  // （生产代码里没有地方显式给），所以默认值必须是「按平台自己推」。
+  // 之前默认成空串，于是 comfySpawnArgv 永远推不出参数——造好了却没人用。
+  const { comfySpawnArgv } = await import("../start.mjs");
+  const realHome = process.env.HOME;
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "spawn-default-"));
+  try {
+    const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    const installPath = path.join(home, "ComfyUI-Installs", "ComfyUI");
+    const comfyRoot = path.join(installPath, "ComfyUI");
+    await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.mkdir(comfyRoot, { recursive: true });
+    await fsp.writeFile(path.join(appSupport, "installations.json"), JSON.stringify([{ id: "inst-7", installPath }]), "utf8");
+    const yaml = path.join(appSupport, "instance-model-paths", "inst-7.yaml");
+    await fsp.writeFile(yaml, "comfy.desktop_0:\n  base_path: '/shared/models'\n", "utf8");
+    await fsp.writeFile(path.join(appSupport, "settings.json"), JSON.stringify({ modelsDirs: ["/shared/models"] }), "utf8");
+    process.env.HOME = home;
+    const derived = comfySpawnArgv({ kind: "python", file: "/usr/bin/true", mainPy: path.join(comfyRoot, "main.py"), cwd: comfyRoot }, 1234);
+    assert.equal(derived.inherited.matched, true, "spawn must find the Desktop dir without being told");
+    assert.deepEqual(derived.args, [path.join(comfyRoot, "main.py"), "--extra-model-paths-config", yaml, "--port", "1234", "--listen", "127.0.0.1"]);
+  } finally {
+    process.env.HOME = realHome;
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("spawnComfy passes the instance's own args through to the child process", async () => {
+  // 这条走的是真 spawn：用一个假的「python」把 argv 记下来，断言启动器真的把
+  // Desktop 的 --extra-model-paths-config 传给了子进程。只测纯函数会漏掉接线。
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "spawn-args-"));
+  try {
+    const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    const installPath = path.join(home, "ComfyUI-Installs", "ComfyUI");
+    const comfyRoot = path.join(installPath, "ComfyUI");
+    await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.mkdir(comfyRoot, { recursive: true });
+    await fsp.writeFile(path.join(appSupport, "installations.json"), JSON.stringify([{ id: "inst-9", installPath }]), "utf8");
+    const yaml = path.join(appSupport, "instance-model-paths", "inst-9.yaml");
+    await fsp.writeFile(yaml, "comfy.desktop_0:\n  base_path: '/shared/models'\n", "utf8");
+    await fsp.writeFile(
+      path.join(appSupport, "settings.json"),
+      JSON.stringify({ modelsDirs: ["/shared/models"], inputDir: "/shared/in", outputDir: "/shared/out" }),
+      "utf8",
+    );
+    const outFile = path.join(home, "argv.json");
+    // 假的解释器：把收到的参数写下来，然后立刻退出。
+    const fakePython = path.join(home, "fake-python");
+    await fsp.writeFile(
+      fakePython,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(outFile)}\n`,
+      { mode: 0o755 },
+    );
+    const { spawnComfy } = await import("../start.mjs");
+    const child = spawnComfy(
+      { kind: "python", file: fakePython, mainPy: path.join(comfyRoot, "main.py"), cwd: comfyRoot },
+      12345,
+      { appSupportDir: appSupport },
+    );
+    // 子进程是 detached + unref 的，它的 exit 不能用来撑住事件循环；轮询产物文件。
+    const started = Date.now();
+    while (!fs.existsSync(outFile) && Date.now() - started < 5000) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(fs.existsSync(outFile), "the spawned executor never recorded its argv");
+    void child;
+    const argv = (await fsp.readFile(outFile, "utf8")).trim().split("\n");
+    assert.deepEqual(argv, [
+      path.join(comfyRoot, "main.py"),
+      "--extra-model-paths-config",
+      yaml,
+      "--input-directory",
+      "/shared/in",
+      "--output-directory",
+      "/shared/out",
+      "--port",
+      "12345",
+      "--listen",
+      "127.0.0.1",
+    ]);
+  } finally {
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
