@@ -757,6 +757,28 @@ export function createResourceManager({
         return String(value || "").replace(/\\/g, "/").replace(/^\.?\//, "").trim().toLowerCase();
     }
 
+    // 「这个名字对应的文件在磁盘上吗？」
+    //
+    // 清单（目录扫描结果 + 执行端 loader 上报的名字）只是**相对路径的来源**，
+    // 从不是「存在」的证据：目录扫描有 5 秒缓存，而执行端的 loader 列表在它自己
+    // 重启前根本不刷新。删掉文件后两者都还会报旧名字，把它们的名字直接当成
+    // 「已安装」就会在删除后立刻点安装时报「资源已齐全」却什么也没下（#15）。
+    // 所以凡是要判「存在」的地方，一律回到磁盘 stat 一次。
+    function locateOnDisk(dir, root, relOrAbs) {
+        const raw = String(relOrAbs || "").replace(/\\/g, "/").replace(/^\.?\//, "");
+        if (!raw) return null;
+        const candidates = path.isAbsolute(raw) ? [raw] : modelRoots(dir, root).map((base) => path.join(base, raw));
+        for (const candidate of candidates) {
+            if (!isFile(candidate)) continue;
+            try {
+                return { abs: candidate, size: fs.statSync(candidate).size };
+            } catch {
+                // 读不到就当作不存在：判定要继续往下走，不能因此报已安装。
+            }
+        }
+        return null;
+    }
+
     // ComfyUI 的 loader 只给相对文件名；用户可能放在子目录或重命名。这里把
     // “文件系统里的相对路径 + loader 列表”合成一份清单，按路径/文件名/体积匹配。
     function inventoryFor(dir, root) {
@@ -880,12 +902,39 @@ export function createResourceManager({
         const inventory = inventoryFor(dir, root);
         const exact = inventory.filter((item) => item.rel === wanted);
         const byBase = inventory.filter((item) => (item.rel.split("/").pop() || item.rel) === wantedBase);
-        const choose = (items) => items.find((item) => sameSize(item)) || null;
+        // 清单是「扫描那一刻」的快照：它带 5 秒缓存，而执行端自己的 loader 列表在重启前
+        // 根本不会刷新。文件被删除后清单里仍有旧条目，先前的实现据此判「已安装」，
+        // 于是删掉文件立刻点安装会报「资源已齐全」却什么都没下（#15）。
+        // 所以清单只用来提供相对路径/别名，是否真的存在一律回到磁盘上确认。
+        const roots = modelRoots(dir, root);
+        const onDisk = (item) => {
+            if (!item) return null;
+            // 缓存里记下的绝对路径可能已经失效（文件被删/移走），不能因此就断定没有：
+            // 同名文件可能还在别的模型根里，所以退回按相对路径在所有根下找一遍。
+            const candidates = [...new Set([item.abs, ...roots.map((base) => path.join(base, item.rel))].filter(Boolean))];
+            const abs = candidates.find((candidate) => isFile(candidate));
+            if (!abs) return null;
+            let size = 0;
+            try {
+                size = fs.statSync(abs).size;
+            } catch {
+                return null;
+            }
+            return { ...item, abs, size };
+        };
+        const choose = (items) => {
+            for (const item of items) {
+                const checked = onDisk(item);
+                // 体积也以磁盘为准：缓存里的 size 可能来自被替换掉的旧文件。
+                if (checked && sameSize(checked)) return checked;
+            }
+            return null;
+        };
         let found = choose(exact) || choose(byBase);
         let matchedBy = found ? (found.rel === wanted ? "path" : "name") : "";
         let mismatch = "";
         if (!found) {
-            const nameCandidate = exact[0] || byBase[0];
+            const nameCandidate = onDisk(exact[0]) || onDisk(byBase[0]);
             if (nameCandidate) {
                 found = nameCandidate;
                 matchedBy = nameCandidate.rel === wanted ? "path" : "name";
@@ -895,9 +944,10 @@ export function createResourceManager({
             }
         }
         if (!found && expectedSize > 0) {
-            const bySize = inventory.filter((item) => item.size === expectedSize && item.size > 0);
-            if (bySize.length === 1) {
-                found = bySize[0];
+            // 先按缓存体积筛，再逐个落盘确认；只有唯一候选才认，仍然要求真实存在。
+            const sized = inventory.filter((item) => item.size === expectedSize && item.size > 0).map(onDisk).filter(Boolean);
+            if (sized.length === 1) {
+                found = sized[0];
                 matchedBy = "size";
             }
         }
@@ -910,8 +960,9 @@ export function createResourceManager({
                 const similar = findSimilarModel(wantedBase, inventory.map((item) => item.rel));
                 if (similar.file) {
                     const candidate = inventory.find((item) => item.rel === similar.file);
-                    if (candidate) {
-                        found = candidate;
+                    const checked = candidate ? onDisk(candidate) : null;
+                    if (checked) {
+                        found = checked;
                         matchedBy = "similar";
                         similarScore = similar.score;
                     }
@@ -1368,8 +1419,12 @@ export function createResourceManager({
         // 用户显式「自选替换」是基本功能：无论自动结果是精确、同名、体积还是相似，
         // 只要用户选过就以用户选择为准；自动匹配只在没有自选时生效。
         const alias = isPip || isNode ? null : resourceAliasFor(resource);
-        const match = alias
-            ? { present: true, path: "", rel: alias.to, size: 0, matchedBy: "alias", mismatch: "" }
+        // 别名同样可能是从执行端的**陈旧** loader 快照里解析出来的名字（用户选过的那个
+        // 文件被删掉后，loader 不重启就还在列表里）。别名只决定「用哪个文件名」，
+        // 到底在不在仍以磁盘为准——否则删完立刻装会报「已齐全」却什么都没装（#15）。
+        const aliasFile = alias ? locateOnDisk(dir, root, alias.to) : null;
+        const match = alias && aliasFile
+            ? { present: true, path: aliasFile.abs, rel: alias.to, size: aliasFile.size, matchedBy: "alias", mismatch: "" }
             : isPip
               ? { present: Boolean(pip.present), path: "", rel: "", size: 0, matchedBy: pip.present ? "python" : "", mismatch: "" }
               : isNode

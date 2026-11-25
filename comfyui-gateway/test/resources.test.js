@@ -108,6 +108,8 @@ test("explicit user replacement overrides an automatic similarity match", async 
     const resources = path.join(root, "resources");
     await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
     await fsp.writeFile(path.join(comfy, "models", "vae", "test-vae-int8.safetensors"), "x");
+    // 自选替换的目标必须是磁盘上真实存在的文件（setup.setModelAliases 也这样要求）。
+    await fsp.writeFile(path.join(comfy, "models", "vae", "local-vae.safetensors"), "y");
     await fsp.mkdir(data, { recursive: true });
     await fsp.mkdir(resources, { recursive: true });
     const index = {
@@ -156,6 +158,7 @@ test("user replacement still wins when the expected file is present", async () =
     const resources = path.join(root, "resources");
     await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
     await fsp.writeFile(path.join(comfy, "models", "vae", "test-vae.safetensors"), "0123456789");
+    await fsp.writeFile(path.join(comfy, "models", "vae", "local-vae.safetensors"), "y");
     await fsp.mkdir(data, { recursive: true });
     await fsp.mkdir(resources, { recursive: true });
     const index = {
@@ -202,6 +205,8 @@ test("resource replacement marks a missing model present and skips download", as
     const data = path.join(root, "data");
     const resources = path.join(root, "resources");
     await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
+    // 被替换成的那份文件真实存在；资源包里的那份不存在，所以仍然「缺失」但要跳过下载。
+    await fsp.writeFile(path.join(comfy, "models", "vae", "local-vae.safetensors"), "y");
     await fsp.mkdir(data, { recursive: true });
     await fsp.mkdir(resources, { recursive: true });
     const index = {
@@ -2340,6 +2345,242 @@ test("loader-only names never count as present without the file", async () => {
         live = false;
         assert.equal(manager.status().resources[0].status, "missing");
     } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// ---------------------------------------------------------------- 判「已安装」以磁盘为准
+
+// 复现 #15：文件从磁盘删除后「立刻」点安装，作业报「资源已齐全」items: []，
+// 磁盘上仍然什么都没有。原因是清单缓存（5 秒 TTL）里还留着删除前的条目，
+// 于是判定跳过了磁盘。这里断言的是对外行为：删完立刻装，必须真的重新下载并落盘。
+test("install re-downloads a file deleted after the inventory was read", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-deleted-after-read-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+
+    const payload = crypto.randomBytes(32 * 1024);
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+        requests += 1;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", payload.length);
+        res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const target = path.join(comfy, "models", "vae", "test.bin");
+    await fsp.writeFile(target, payload);
+
+    const index = {
+        schema: 1,
+        version: "test-deleted-after-read-1",
+        packs: [{ id: "test", resources: ["test-file"] }],
+        resources: [
+            {
+                id: "test-file",
+                type: "model",
+                label: "Test file",
+                target: "vae/test.bin",
+                size: payload.length,
+                sha256: digest,
+                sources: [{ url: `http://127.0.0.1:${port}/test.bin` }],
+            },
+            // 同目录的另一个缺失资源：它的判定会遍历该目录，从而把 test.bin 写进清单缓存。
+            // 真实场景里就是资源中心一次性扫过几十个资源。
+            {
+                id: "other-file",
+                type: "model",
+                label: "Other file",
+                target: "vae/other.bin",
+                size: 1234,
+                sources: [{ url: `http://127.0.0.1:${port}/other.bin` }],
+            },
+        ],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: { loaderOptions: () => ({ VAELoader: ["test.bin"] }), status: () => ({ comfyReachable: true }), scan: async () => ({}) },
+        logger: null,
+    });
+
+    try {
+        await manager.init();
+        // 先读一次状态：这会填充清单缓存（用户看到「已安装」的正常路径）。
+        assert.equal(manager.status().resources.find((item) => item.id === "test-file").status, "present");
+
+        // 用户从磁盘删掉文件，然后立刻点安装。
+        await fsp.unlink(target);
+        assert.equal(fs.existsSync(target), false);
+
+        const job = manager.install({ ids: ["test-file"] });
+        // 关键断言：不能在删除后的第一次点击就报「已齐全」。
+        assert.equal(job.items.length, 1, `应为缺失并排队下载，实际 message=${job.message}`);
+
+        const finished = await waitForJob(manager, job.id);
+        assert.equal(finished.status, "done", JSON.stringify(finished));
+        assert.deepEqual(await fsp.readFile(target), payload, "必须真的重新下载并落盘");
+        assert.ok(requests > 0, "应当发起过下载请求");
+        assert.equal(manager.status().resources.find((item) => item.id === "test-file").status, "present");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// 报告清单只能补充相对路径/别名，不能单独把不存在的文件判成存在。
+// 这里清单里有一条「同 basename、不同子目录」的历史条目（体积也相同），
+// 文件已经不在磁盘上：判定必须是缺失，安装必须重新下载。
+test("an inventory entry pointing at a deleted file is reported missing", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-stale-inventory-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models", "vae", "sub"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+
+    const payload = Buffer.alloc(4096, 3);
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    const nested = path.join(comfy, "models", "vae", "sub", "test.bin");
+    await fsp.writeFile(nested, payload);
+
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+        requests += 1;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", payload.length);
+        res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const index = {
+        schema: 1,
+        version: "test-stale-inventory-1",
+        packs: [{ id: "test", resources: ["test-file"] }],
+        resources: [
+            {
+                id: "test-file",
+                type: "model",
+                label: "Test file",
+                target: "vae/test.bin",
+                size: payload.length,
+                sha256: digest,
+                sources: [{ url: `http://127.0.0.1:${port}/test.bin` }],
+            },
+        ],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: { loaderOptions: () => ({}), status: () => ({ comfyReachable: true }), scan: async () => ({}) },
+        logger: null,
+    });
+
+    try {
+        await manager.init();
+        // 缓存里有 sub/test.bin（同 basename、同体积），按名字能认上。
+        assert.equal(manager.status().resources[0].status, "present");
+
+        await fsp.unlink(nested);
+        const item = manager.status().resources[0];
+        assert.equal(item.status, "missing", `清单指向的文件已不存在，必须报缺失（matchedBy=${item.matchedBy}）`);
+
+        const job = manager.install({ ids: ["test-file"] });
+        assert.equal(job.items.length, 1, `应为缺失并排队下载，实际 message=${job.message}`);
+        const finished = await waitForJob(manager, job.id);
+        assert.equal(finished.status, "done", JSON.stringify(finished));
+        assert.deepEqual(await fsp.readFile(path.join(comfy, "models", "vae", "test.bin")), payload);
+        assert.ok(requests > 0, "应当发起过下载请求");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// 同一个洞的另一条路径：用户「自选替换」的别名靠 loader 列表解析出文件名，
+// 而 loader 列表是执行端启动时的快照。别名指向的文件被删掉后，仍然不能算已安装。
+test("a user alias resolved from a stale loader list is not present once the file is gone", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-alias-deleted-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+
+    const mine = path.join(comfy, "models", "vae", "mine.safetensors");
+    await fsp.writeFile(mine, "0123456789");
+
+    const payload = Buffer.alloc(2048, 5);
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+        requests += 1;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", payload.length);
+        res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const index = {
+        schema: 1,
+        version: "test-alias-deleted-1",
+        packs: [{ id: "test", resources: ["test-vae"] }],
+        resources: [
+            {
+                id: "test-vae",
+                type: "model",
+                label: "Test VAE",
+                target: "vae/test-vae.safetensors",
+                size: payload.length,
+                sha256: digest,
+                sources: [{ url: `http://127.0.0.1:${port}/test-vae.safetensors` }],
+            },
+        ],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+
+    // loader 列表是陈旧快照：一直报 mine.safetensors，即使文件已被删除。
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: {
+            loaderOptions: () => ({ VAELoader: ["mine.safetensors"] }),
+            userModelAliasFor: () => "mine.safetensors",
+            status: () => ({ comfyReachable: true }),
+            scan: async () => ({}),
+        },
+        logger: null,
+    });
+
+    try {
+        await manager.init();
+        assert.equal(manager.status().resources[0].status, "present");
+        assert.equal(manager.status().resources[0].matchedBy, "alias");
+
+        await fsp.unlink(mine);
+        const item = manager.status().resources[0];
+        assert.equal(item.status, "missing", `别名指向的文件已不存在，必须报缺失（matchedBy=${item.matchedBy}）`);
+
+        const job = manager.install({ ids: ["test-vae"] });
+        assert.equal(job.items.length, 1, `应为缺失并排队下载，实际 message=${job.message}`);
+        const finished = await waitForJob(manager, job.id);
+        assert.equal(finished.status, "done", JSON.stringify(finished));
+        assert.deepEqual(await fsp.readFile(path.join(comfy, "models", "vae", "test-vae.safetensors")), payload);
+        assert.ok(requests > 0, "应当发起过下载请求");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
         await fsp.rm(root, { recursive: true, force: true });
     }
 });
