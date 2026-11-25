@@ -2376,12 +2376,18 @@ export function createResourceManager({
      * 返回 { checked, ok, reason }。`checked: false` 表示没有可用的解释器，
      * 那不是通过——调用方必须如实告诉用户「无法复验」，而不是假装成功。
      */
-    async function importCheckNode(target, python) {
+    async function importCheckNode(target, python, executorRoot = "") {
         if (!python) return { checked: false, ok: false, reason: "没有可用的解释器，无法复验节点能否加载" };
-        // 与 ComfyUI 加载自定义节点的方式保持一致：把节点目录加进 sys.path，
-        // 以包的形式导入它（__init__.py 就是入口）。
+        // 与 ComfyUI 加载自定义节点的方式保持一致：
+        //   - 工作目录是执行端根目录（ComfyUI 自己就是从那里跑的）；
+        //   - 根目录在 sys.path 上，所以 `import comfy` / `import folder_paths`
+        //     这些顶层模块能解析到。
+        // 少了这一条，几乎每个真实节点都会被误判成「加载不了」并回滚。
         const script = [
             "import importlib.util, os, sys, traceback",
+            "root = sys.argv[2]",
+            "if root and root not in sys.path:",
+            "    sys.path.insert(0, root)",
             "target = sys.argv[1]",
             "name = os.path.basename(target.rstrip(os.sep))",
             "try:",
@@ -2396,8 +2402,8 @@ export function createResourceManager({
             "sys.exit(0)",
         ].join("\n");
         return await new Promise((resolve) => {
-            const child = spawn(python, ["-c", script, target], {
-                cwd: path.dirname(target),
+            const child = spawn(python, ["-c", script, target, executorRoot || ""], {
+                cwd: executorRoot || path.dirname(target),
                 env: { ...process.env, PYTHONIOENCODING: "utf-8" },
             });
             let output = "";
@@ -2446,7 +2452,7 @@ export function createResourceManager({
         jobItem.status = "verifying";
         jobItem.message = "正在复验节点能否加载…";
         updateJob(jobItem.job);
-        const check = await importCheckNode(target, python);
+        const check = await importCheckNode(target, python, comfyRoot());
         jobItem.importChecked = check.checked && check.ok;
         if (!check.checked) {
             // 没有解释器就说没有：不假装通过，也不因此回滚一个可能完全正常的节点。
@@ -3010,6 +3016,9 @@ export function createResourceManager({
                 } catch (error) {
                     item.status = "error";
                     item.error = truncate(error.message || String(error), 500);
+                    // 可操作提示（怎么改权限、该换哪个目录）必须随错误一起到用户面前，
+                    // 否则「目录不可写」等于什么也没说。
+                    if (error.hint) item.hint = error.hint;
                     logger?.warn?.(`资源安装失败 ${item.id}: ${item.error}`);
                 } finally {
                     job.controllers.delete(item.id);
@@ -3121,6 +3130,97 @@ export function createResourceManager({
     }
 
     let activeJob = null;
+
+    /**
+     * 只读清单：不下载、不写盘，把「这次安装会做什么」先算出来给用户看。
+     *
+     * 这是运行任何安装前的必经一步——先看清要下哪些文件、从哪来、多大、
+     * 落到哪里、有没有 sha 校验，再决定是否落盘。体积是估算的最大值，
+     * 不是承诺值：来源顺序会变，但不会比它更大。
+     */
+    function plan({ ids = [], packs = [] } = {}) {
+        if (!index) throw new Error("资源索引尚未加载");
+        const selected = selectResources({ ids, packs });
+        const root = comfyRoot();
+        const entries = [];
+        const gaps = [];
+        let totalBytes = 0;
+        let shaCount = 0;
+        for (const resource of selected) {
+            const statusItem = resourceStatus(resource, root);
+            if (statusItem.status === "present") continue;
+            if (statusItem.status === "platform-gap") {
+                gaps.push({ id: resource.id, label: resource.label || resource.id, reason: statusItem.platformGap?.reason || "" });
+                continue;
+            }
+            const sources = (() => {
+                try {
+                    return installSources(resource, allowOverseas?.());
+                } catch (error) {
+                    // 清单阶段不抛错：把「这个资源下不了」作为一行展示，用户自己决定。
+                    return [];
+                }
+            })();
+            let target = "";
+            let targetError = "";
+            try {
+                target = targetPath(resource, root);
+            } catch (error) {
+                targetError = error.message;
+            }
+            const size = Number(resource.size) || 0;
+            totalBytes += size;
+            if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            entries.push({
+                id: resource.id,
+                label: resource.label || resource.id,
+                type: resource.type || "model",
+                target,
+                targetError,
+                size,
+                sha256: resource.sha256 || "",
+                shaVerified: Boolean(resource.sha256 || sources.some((source) => source.sha256)),
+                // 真实的候选顺序（已按国内源优先过滤）。
+                sources: sources.map((source) => ({
+                    url: source.url || "",
+                    label: source.label || "",
+                    kind: source.kind || "",
+                    host: (() => {
+                        try {
+                            return source.url ? new URL(source.url).hostname : "";
+                        } catch {
+                            return "";
+                        }
+                    })(),
+                    size: Number(source.size) || 0,
+                    sha256: String(source.sha256 || ""),
+                })),
+                sourceCount: sources.length,
+                blockedReason: sources.length ? "" : targetError || "没有可用的下载源（只剩国外源，或索引未配置）",
+            });
+        }
+        const writableRoots = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        return {
+            ok: true,
+            root,
+            rootPlan: (() => {
+                try {
+                    return modelRootPlan("upscale_models");
+                } catch {
+                    return null;
+                }
+            })(),
+            entries,
+            platformGaps: gaps,
+            totalBytes,
+            totalLabel: totalBytes ? `${(totalBytes / 1024 ** 3).toFixed(2)} GB` : "0",
+            shaVerified: shaCount,
+            shaMissing: entries.length - shaCount,
+            targets: writableRoots,
+            allowOverseas: Boolean(allowOverseas?.()),
+            mode: connectionMode?.() || "",
+        };
+    }
 
     function install({ ids = [], packs = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
@@ -3265,5 +3365,5 @@ export function createResourceManager({
         runtimeStatusCache.clear();
     }
 
-    return { init, status, refresh, install, setMainModel, setResourceReplacement, pickResourceReplacement, getJob, cancelJob, invalidate, runtimeProblemsFor, comfyRoot, comfyPython, indexPath };
+    return { init, status, refresh, plan, install, setMainModel, setResourceReplacement, pickResourceReplacement, getJob, cancelJob, invalidate, runtimeProblemsFor, comfyRoot, comfyPython, indexPath };
 }

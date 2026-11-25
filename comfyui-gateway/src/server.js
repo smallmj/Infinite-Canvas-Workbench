@@ -1139,6 +1139,18 @@ export async function createGatewayApp(overrides = {}) {
     }
   });
 
+  // 只读清单：不落盘。用户先看清要下什么、多大、从哪来、落到哪，再决定。
+  app.post("/api/resources/plan", (req, res) => {
+    try {
+      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const packs = Array.isArray(req.body?.packs) ? req.body.packs : [];
+      if (!ids.length && !packs.length) throw new Error("请选择要安装的资源或功能包");
+      res.json({ ok: true, plan: resources.plan({ ids, packs }) });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: { message: error.message } });
+    }
+  });
+
   app.post("/api/resources/install", (req, res) => {
     try {
       const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
@@ -1352,6 +1364,45 @@ export async function createGatewayApp(overrides = {}) {
     }
 
     throw new HttpError(plan.message || "执行端无法重启", { status: 503, code: "restart_unavailable" });
+  });
+
+  // 「转由工作台托管并重启」——adopt 降级链的最后一个出口。
+  // 它会结束用户自己开着的执行端，所以要求请求体显式 confirm: true；
+  // 缺了就直接拒，绝不在用户没点的情况下替他把窗口关掉。
+  app.post("/api/system/takeover-comfy", async (req, res) => {
+    const { capabilities } = await currentCapabilities();
+    if (capabilities.mode === "remote") {
+      throw new HttpError(`远端模式下不能接管执行端：${capabilities.layers.control?.reason || ""}`, {
+        status: 403,
+        code: "takeover_remote_unavailable",
+      });
+    }
+    if (req.body?.confirm !== true) {
+      throw new HttpError("接管并重启会结束当前正在运行的执行端；需要显式确认（confirm: true）后才执行", {
+        status: 400,
+        code: "takeover_confirmation_required",
+      });
+    }
+    if (!config.launcherControlUrl) {
+      throw new HttpError("启动器未运行，无法接管执行端", { status: 503, code: "launcher_unavailable" });
+    }
+    try {
+      const response = await fetch(`${config.launcherControlUrl}/takeover-comfy`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+        signal: AbortSignal.timeout(360000),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.ok === false) {
+        throw new HttpError(data.error || "接管并重启失败", { status: response.status === 409 ? 409 : 502, code: "takeover_failed", details: data });
+      }
+      lastOOM = null;
+      res.json({ ...data, action: "takeover-restart", killsUserProcess: true, requiresUserAction: false });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(`无法联系启动器：${error.message}`, { status: 503, code: "launcher_unreachable" });
+    }
   });
 
   app.post("/api/system/shutdown", (req, res) => {

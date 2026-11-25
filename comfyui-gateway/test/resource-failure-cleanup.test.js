@@ -142,6 +142,8 @@ test("a read-only model root is refused before any download starts", async () =>
         assert.equal(finished.status, "error");
         // 关键点：报的是「目录不可写」，而且**没有**发生下载。
         assert.match(finished.items[0].error, /不可写|只读|无法写入/);
+        // 光说「不可写」不够：必须告诉用户能怎么改。
+        assert.match(finished.items[0].hint, /权限|可写/);
         assert.equal(hits, 0, `download must not start when the target is read-only (hits=${hits})`);
         const leftovers = await listAll(vae);
         assert.deepEqual(leftovers, []);

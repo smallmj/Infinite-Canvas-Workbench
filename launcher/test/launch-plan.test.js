@@ -647,3 +647,30 @@ test("comfy ownership reports the launcher-held child, never the listening addre
     assert.equal(none.relation, "none");
     assert.equal(none.url, "");
 });
+
+// 「转由工作台托管并重启」是 adopt 降级链的最后一个出口。
+// 它会结束用户自己开着的进程，所以**必须**有一个显式的确认位；
+// 没有确认就执行，等于替用户做了他没同意的事。
+test("takeover-and-restart refuses without an explicit confirmation", async () => {
+    const { takeOverAndRestart } = await import("../start.mjs");
+    await assert.rejects(
+        () => takeOverAndRestart({ comfyUrl: "http://127.0.0.1:18188" }, { confirm: false }),
+        (error) => error.status === 400 && /确认/.test(error.message),
+    );
+    // 参数整个缺失也一样拒：不能靠「没传就默认同意」。
+    await assert.rejects(
+        () => takeOverAndRestart({ comfyUrl: "http://127.0.0.1:18188" }),
+        (error) => error.status === 400,
+    );
+});
+
+test("the takeover action is a separate, opt-in control endpoint", async () => {
+    // 这条用例守的是契约本身：控制口里必须有这个名字的动作，
+    // 且它只由用户从画布点出来——启动器不会在启动流程里自己调它。
+    const source = await fsp.readFile(new URL("../start.mjs", import.meta.url), "utf8");
+    assert.match(source, /pathname === "\/takeover-comfy"/, "the launcher must expose /takeover-comfy");
+    assert.match(source, /body\.confirm === true/, "takeover must require an explicit confirm flag");
+    // 自启动路径里不能出现它：没有任何自动流程会替用户接管。
+    const mainFlow = source.slice(source.indexOf("async function main()"));
+    assert.ok(!mainFlow.includes("takeOverAndRestart(cfg"), "the startup path must never invoke takeover on its own");
+});

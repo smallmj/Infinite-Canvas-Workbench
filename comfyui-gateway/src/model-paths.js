@@ -268,11 +268,15 @@ function desktopSettingsRoots({ settings, dir = "" } = {}) {
  * PLAN §6.1 的模型根解析顺序（从具体到抽象，后者不覆盖前者）：
  *
  *   1. 用户在设置里显式指定的模型根（`explicitRoots`，最高优先）
- *   2. 执行端自己上报的 folder paths —— 那是它**此刻真正在用**的目录
- *   3. Desktop 实例的 `settings.json` 的 `modelsDirs`
- *   4. Desktop 实例生成的 `instance-model-paths/*.yaml` 的 `base_path`（只读）
+ *   2. Desktop 实例：`settings.json` 的 `modelsDirs`
+ *   3. Desktop 实例生成的 `instance-model-paths/*.yaml` 的 `base_path`（只读）
+ *   4. 执行端自己上报的 folder paths
  *   5. `<comfyDir>/models`
  *   6. `remote` 模式：解析不到，明确不可用
+ *
+ * 第 4 条不在 §6.1 的原文里，但它排在**盲猜**的 `<comfyDir>/models` 之前：
+ * 「执行端此刻真正在扫哪些目录」是它自己报告的实时事实，比按目录结构猜出来
+ * 的那条更硬。Desktop 的声明仍按 §6.1 优先于它。
  *
  * 返回值带 `source`，好让上层把「命中哪条规则」说清楚，而不是只给一个路径。
  */
@@ -295,10 +299,6 @@ export function resolveModelRootPlan({
     const explicit = (Array.isArray(explicitRoots) ? explicitRoots : []).filter((entry) => typeof entry === "string" && entry.trim());
     if (explicit.length) {
         return { dir, source: "explicit", reason: "用户在设置里显式指定了模型根", roots: [...new Set(explicit.map((entry) => path.resolve(entry)))] };
-    }
-    const live = keys.flatMap((key) => (Array.isArray(folderPaths?.[key]) ? folderPaths[key] : [])).filter((entry) => typeof entry === "string" && entry.trim());
-    if (live.length) {
-        return { dir, source: "folder-paths", reason: "执行端自己上报的 folder paths", roots: [...new Set(live.map((entry) => path.resolve(entry)))] };
     }
     const settings =
         desktopSettings ||
@@ -328,6 +328,10 @@ export function resolveModelRootPlan({
                 desktopInstance: owner,
             };
         }
+    }
+    const live = keys.flatMap((key) => (Array.isArray(folderPaths?.[key]) ? folderPaths[key] : [])).filter((entry) => typeof entry === "string" && entry.trim());
+    if (live.length) {
+        return { dir, source: "folder-paths", reason: "执行端自己上报的 folder paths", roots: [...new Set(live.map((entry) => path.resolve(entry)))] };
     }
     const base = comfyRoot || comfyDir;
     if (base) {
