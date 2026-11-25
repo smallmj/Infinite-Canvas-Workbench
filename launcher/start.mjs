@@ -27,6 +27,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 import { installBundledNodes } from "./bootstrap-nodes.mjs";
+import { desktopAppSupportDir, desktopLaunchArgsFor } from "./comfy-launch-args.mjs";
 import {
   electronCandidates,
   extractArchive,
@@ -599,13 +600,44 @@ async function listenCanvasServer(cfg, preferredPort) {
   throw lastError || new Error("画布端口不可用");
 }
 
-function spawnComfy(plan, port = COMFY_PORT_FIRST) {
+/**
+ * 这个计划该带哪些「该实例原本的」参数（#14）。
+ *
+ * 只有 python 直启可控：Desktop 的 exe / 厂商 .bat 自己决定 argv，我们塞不进去。
+ * 所以这里只回答「python 计划额外加什么」，其余返回空数组。
+ *
+ * 语义上必须 matched —— 不 matched 说明这个目录不归 Desktop 管，
+ * 一个参数都不能加（否则就是把别人的实例改到 Desktop 的共享库上）。
+ */
+export function comfySpawnArgv(plan, port, { appSupportDir = "", desktopArgsFor = desktopLaunchArgsFor } = {}) {
+  if (!plan || plan.kind !== "python") return { file: plan?.file || "", args: [], inherited: { matched: false, args: [] } };
+  const root = plan.cwd || (plan.mainPy ? path.dirname(plan.mainPy) : "");
+  let inherited;
+  try {
+    inherited = desktopArgsFor({ appSupportDir, comfyRoot: root });
+  } catch (error) {
+    // 读 Desktop 配置失败不能挡住启动：那只是「不能沿用它的参数」，
+    // 退化成从前的行为（只绑端口），并留下可读日志。
+    log(`读取 Comfy Desktop 启动参数失败：${error?.message || error}`, "WARN");
+    inherited = { matched: false, args: [] };
+  }
+  const extra = inherited.matched && Array.isArray(inherited.args) ? inherited.args : [];
+  // 只绑回环，绝不开 0.0.0.0。
+  const args = [plan.mainPy, ...extra, "--port", String(port), "--listen", "127.0.0.1"];
+  return { file: plan.file, args, inherited };
+}
+
+function spawnComfy(plan, port = COMFY_PORT_FIRST, { appSupportDir = "" } = {}) {
   // detached 是必须的：执行端要成为自己的进程组组长，结束时才能按组把孙进程一起带走。
   const options = spawnOptions({ cwd: plan.cwd, detached: true, stdio: "ignore", windowsHide: plan.kind !== "script" });
   let child;
   if (plan.kind === "python") {
-    // 只绑回环，绝不开 0.0.0.0。
-    child = spawn(plan.file, [plan.mainPy, "--port", String(port), "--listen", "127.0.0.1"], options);
+    // 沿用该实例原本的模型路径映射/输入输出目录（#14）：少了这条，我们起的实例
+    // 与 Desktop 自己起的那个扫的不是同一棵模型树，装进共享库的权重它看不见。
+    const { file, args, inherited } = comfySpawnArgv(plan, port, { appSupportDir });
+    if (inherited.matched && inherited.args?.length) log(`沿用该 Desktop 实例的启动参数：${inherited.args.join(" ")}`);
+    else if (inherited.matched) log("该 Desktop 实例没有额外的模型路径映射参数（模型根即 <ComfyUI>/models）");
+    child = spawn(file, args, options);
   } else if (plan.kind === "desktop") {
     child = spawn(plan.file, [], { ...options, windowsHide: false });
   } else if (plan.kind === "script" && process.platform !== "win32") {
@@ -2272,4 +2304,4 @@ if (invokedDirectly) {
   });
 }
 
-export { comfyInstallInfo, resolveLaunchPlan, findComfyInstall, comfyPortCandidates, detectComfy, probeAnyComfy, listenCanvasServer, isLoopbackHost, normalizeHost, browseHostFor, requestGatewayShutdown, createCanvasServer };
+export { spawnComfy, comfyInstallInfo, resolveLaunchPlan, findComfyInstall, comfyPortCandidates, detectComfy, probeAnyComfy, listenCanvasServer, isLoopbackHost, normalizeHost, browseHostFor, requestGatewayShutdown, createCanvasServer };
