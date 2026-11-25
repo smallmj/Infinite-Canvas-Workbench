@@ -1693,6 +1693,88 @@ function startSessionWatchdog(cfg, gatewayUrl) {
   state.sessionTimer = timer;
 }
 
+/* --------------------------------------------------- 转由工作台托管并重启 */
+
+/**
+ * 「转由工作台托管并重启」——**只在用户显式点这个动作时**执行。
+ *
+ * adopt 场景下执行端是用户自己开着的，工作台没有它的子进程句柄。
+ * Manager reboot 用不了时（安全级别、老版本、接口缺失），唯一能走的是：
+ * 用户同意 → 我们按端口接管 → 结束那个进程 → 用启动器认可的启动计划重新拉起。
+ *
+ * 三条自律：
+ *   - 不接受任何请求体里的路径/命令：启动计划只从本机探测结果推导；
+ *   - 明确的 `confirm: true` 才动手（缺了就直接拒），因为这一步会关掉用户开着的窗口；
+ *   - 做完之后如实报告「结束了哪些 PID」，让人能对上自己的进程。
+ */
+export async function takeOverAndRestart(cfg, { confirm = false } = {}) {
+  if (confirm !== true) {
+    const error = new Error("接管并重启会结束当前正在运行的执行端进程；需要显式确认（confirm: true）后才执行");
+    error.status = 400;
+    throw error;
+  }
+  if (state.restarting) {
+    const error = new Error("执行端正在重启，请稍候");
+    error.status = 409;
+    throw error;
+  }
+  if (state.comfyChild && state.comfyChild.exitCode === null && state.comfyChild.signalCode === null) {
+    // 已经是工作台的子进程了，走普通重启就够了，不该再「接管」一次。
+    return { ok: false, alreadyOwned: true, error: "执行端已由工作台托管，直接重启即可" };
+  }
+  state.restarting = true;
+  const startedAt = Date.now();
+  const targetUrl = state.comfyUrl || cfg.comfyUrl;
+  const report = { ok: false, action: "takeover-restart", steps: [], stoppedPids: [] };
+  try {
+    const pids = await comfyListenerPidsForKill(targetUrl);
+    if (!pids.length) {
+      // 与其报「没东西可接管」，不如照常拉起一个（用户点这个按钮的意图就是「给我重启」）。
+      report.steps.push({ name: "检查监听进程", pids: [], note: "没有正在监听的执行端，直接拉起" });
+    }
+    for (const pid of pids) {
+      const result = await terminateTree(pid, { groupLeader: false, logger: log });
+      if (result.ok) report.stoppedPids.push(pid);
+      log(result.ok ? `已按用户请求结束执行端进程（PID ${pid}）` : `结束执行端进程（PID ${pid}）失败`, result.ok ? "INFO" : "WARN");
+    }
+    report.steps.push({ name: "结束原进程", stoppedPids: [...report.stoppedPids] });
+
+    // 等端口真的空出来，否则新进程会起在另一个端口上，用户会以为「我的工程不见了」。
+    const closeStarted = Date.now();
+    while (Date.now() - closeStarted < 30000) {
+      if (!(await probeComfy(targetUrl))) break;
+      await delay(500);
+    }
+    if (await probeComfy(targetUrl)) throw new Error("执行端端口未能在 30 秒内释放");
+
+    const install = findComfyInstall(cfg);
+    const plan = resolveLaunchPlan(install);
+    if (!plan) throw new Error(`未找到执行端启动方式（comfyDir=${cfg.comfyDir || "空"}）`);
+    // 接管后由启动器持有子进程：从这里起 ownership 会报 spawn。
+    state.comfyChild = spawnComfy(plan, portFromUrl(targetUrl));
+    const ready = await waitFor("执行端（接管重启）", async () => probeAnyComfy(comfyPortCandidates(cfg), 900), cfg.comfyStartTimeoutSec, {
+      intervalMs: 2000,
+      progressEveryMs: 15000,
+    });
+    if (!ready) throw new Error("执行端未在超时时间内重新就绪");
+    state.comfyUrl = ready.url;
+    state.adoptedComfyUrl = null;
+    report.ok = true;
+    report.comfyUrl = ready.url;
+    report.ownedProcess = true;
+    report.durationMs = Date.now() - startedAt;
+    report.message = `已结束 ${report.stoppedPids.length} 个原进程，并由工作台重新拉起执行端：${ready.url}`;
+    log(`接管并重启完成：${ready.url}（结束 ${report.stoppedPids.length} 个进程）`);
+    return report;
+  } catch (error) {
+    report.error = error?.message || String(error);
+    report.durationMs = Date.now() - startedAt;
+    return report;
+  } finally {
+    state.restarting = false;
+  }
+}
+
 /* ------------------------------------------------------ ComfyUI 清理重启 */
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1871,6 +1953,20 @@ async function startControlServer(cfg) {
       if (req.method === "POST" && pathname === "/restart-comfy") {
         res.setTimeout(360000);
         const report = await restartComfy(cfg);
+        res.end(JSON.stringify(report));
+        return;
+      }
+      // 只在用户点了「转由工作台托管并重启」时被调用。没有 confirm 一律拒绝。
+      if (req.method === "POST" && pathname === "/takeover-comfy") {
+        res.setTimeout(360000);
+        if (!state.comfyChild && state.adoptedComfyUrl === null && !state.comfyUrl && !cfg.comfyUrl) {
+          res.statusCode = 409;
+          res.end(JSON.stringify({ ok: false, error: "没有可接管的执行端地址" }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const report = await takeOverAndRestart(cfg, { confirm: body.confirm === true });
+        if (!report.ok) res.statusCode = report.alreadyOwned ? 409 : 500;
         res.end(JSON.stringify(report));
         return;
       }
