@@ -397,6 +397,8 @@ export function resolveModelRootPlan({
                 reason: "Comfy Desktop 设置里的 modelsDirs",
                 roots: checked.roots,
                 consistent: checked.consistent,
+                declaredRoots: checked.consistent === true ? fromSettings : [],
+                liveRoots: checked.consistent === true ? liveRoots : [],
                 desktopInstance: owner,
             };
         }
@@ -423,6 +425,8 @@ export function resolveModelRootPlan({
                 reason: "Comfy Desktop 生成的 instance-model-paths 映射（只读）",
                 roots: checked.roots,
                 consistent: checked.consistent,
+                declaredRoots: checked.consistent === true ? declared : [],
+                liveRoots: checked.consistent === true ? liveRoots : [],
                 files: fromYaml.files,
                 desktopInstance: owner,
             };
