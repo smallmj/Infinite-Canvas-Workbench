@@ -610,11 +610,14 @@ async function listenCanvasServer(cfg, preferredPort) {
  * 一个参数都不能加（否则就是把别人的实例改到 Desktop 的共享库上）。
  */
 export function comfySpawnArgv(plan, port, { appSupportDir = "", desktopArgsFor = desktopLaunchArgsFor } = {}) {
+  // 默认按平台自己推 Desktop 应用目录：生产代码里没有地方显式传它，
+  // 默认成空串会让「沿用实例参数」永远推不出来（造好了却没人用）。
+  const supportDir = appSupportDir || desktopAppSupportDir();
   if (!plan || plan.kind !== "python") return { file: plan?.file || "", args: [], inherited: { matched: false, args: [] } };
   const root = plan.cwd || (plan.mainPy ? path.dirname(plan.mainPy) : "");
   let inherited;
   try {
-    inherited = desktopArgsFor({ appSupportDir, comfyRoot: root });
+    inherited = desktopArgsFor({ appSupportDir: supportDir, comfyRoot: root });
   } catch (error) {
     // 读 Desktop 配置失败不能挡住启动：那只是「不能沿用它的参数」，
     // 退化成从前的行为（只绑端口），并留下可读日志。

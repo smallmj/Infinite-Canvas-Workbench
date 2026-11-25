@@ -765,6 +765,33 @@ test("desktopAppSupportDir derives the per-OS location instead of a hardcoded ma
   assert.equal(desktopAppSupportDir({ home: "", platform: "darwin", env: {} }), "");
 });
 
+test("spawn inherits the args by deriving the Desktop dir itself, not only when told", async () => {
+  // 这条守的是接线而不是逻辑：spawnComfy 在真实启动路径上**不会**传 appSupportDir
+  // （生产代码里没有地方显式给），所以默认值必须是「按平台自己推」。
+  // 之前默认成空串，于是 comfySpawnArgv 永远推不出参数——造好了却没人用。
+  const { comfySpawnArgv } = await import("../start.mjs");
+  const realHome = process.env.HOME;
+  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "spawn-default-"));
+  try {
+    const appSupport = path.join(home, "Library", "Application Support", "Comfy Desktop");
+    const installPath = path.join(home, "ComfyUI-Installs", "ComfyUI");
+    const comfyRoot = path.join(installPath, "ComfyUI");
+    await fsp.mkdir(path.join(appSupport, "instance-model-paths"), { recursive: true });
+    await fsp.mkdir(comfyRoot, { recursive: true });
+    await fsp.writeFile(path.join(appSupport, "installations.json"), JSON.stringify([{ id: "inst-7", installPath }]), "utf8");
+    const yaml = path.join(appSupport, "instance-model-paths", "inst-7.yaml");
+    await fsp.writeFile(yaml, "comfy.desktop_0:\n  base_path: '/shared/models'\n", "utf8");
+    await fsp.writeFile(path.join(appSupport, "settings.json"), JSON.stringify({ modelsDirs: ["/shared/models"] }), "utf8");
+    process.env.HOME = home;
+    const derived = comfySpawnArgv({ kind: "python", file: "/usr/bin/true", mainPy: path.join(comfyRoot, "main.py"), cwd: comfyRoot }, 1234);
+    assert.equal(derived.inherited.matched, true, "spawn must find the Desktop dir without being told");
+    assert.deepEqual(derived.args, [path.join(comfyRoot, "main.py"), "--extra-model-paths-config", yaml, "--port", "1234", "--listen", "127.0.0.1"]);
+  } finally {
+    process.env.HOME = realHome;
+    await fsp.rm(home, { recursive: true, force: true });
+  }
+});
+
 test("spawnComfy passes the instance's own args through to the child process", async () => {
   // 这条走的是真 spawn：用一个假的「python」把 argv 记下来，断言启动器真的把
   // Desktop 的 --extra-model-paths-config 传给了子进程。只测纯函数会漏掉接线。
