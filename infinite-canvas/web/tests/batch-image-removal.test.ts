@@ -77,7 +77,17 @@ test("deleting the last image clears every top-level media field so the node is 
 test("a stale cover whose primary record is already gone is re-derived from a survivor", () => {
     // A deleted image can leave primaryImageId naming a record that is no longer in the list
     // (v0.25.0 did exactly that), with the cover still pointing at that deleted media.
-    const stale: CanvasNodeMetadata = { ...batchMetadata([image("two")]), content: "https://media/one.png", storageKey: "image:one", naturalWidth: 1000, naturalHeight: 500, bytes: 900, primaryImageId: "one", count: 1, images: [image("two"), image("three")] };
+    const stale: CanvasNodeMetadata = {
+        ...batchMetadata([image("two")]),
+        content: "https://media/one.png",
+        storageKey: "image:one",
+        naturalWidth: 1000,
+        naturalHeight: 500,
+        bytes: 900,
+        primaryImageId: "one",
+        count: 1,
+        images: [image("two"), image("three")],
+    };
     const result = removeBatchImage(stale, "three");
 
     expect(result.images?.map((item) => item.id)).toEqual(["two"]);
