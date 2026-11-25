@@ -3,7 +3,7 @@
 ## Unreleased
 
 + [新增] 工作流可用性从三态扩成四态，并把「缺资源」与「这台机器跑不了」分开：注册表声明 `requiresBackend`（`cuda`/`mps`/`cpu`/`any`）与可选 `minMemoryGb`，运行时用执行端自己上报的 `/system_stats`（`system.os`、`devices[].type`、`devices[].vram_total`）对账，两者不匹配即**平台缺口**，缺节点/权重仍是**资源缺口**，文件已落盘但未加载仍是**待重启**。任一方向没有数据就不下结论——未知绝不写成缺口。
-+ [调整] 两类缺口的文案与动作分叉：资源缺口引导去资源中心安装；平台缺口写明「需要什么 / 实际是什么」，并明说装资源没用，只能换权重变体或换执行端；`/api/upscale/workflows`、资源卡的工作流行与超分对话框都不再给平台缺口一个「安装」按钮。可靠性上按保守口径填声明：41 个工作流里只有 19 个能证明是 CUDA-only 的才标（TensorRT VAE、sageattention CUDA、Triton SolAttn、Windows PE 版 TE-Speed），其余留空。
++ [调整] 两类缺口的文案与动作分叉：资源缺口引导去资源中心安装；平台缺口写明「需要什么 / 实际是什么」，并明说装资源没用，只能换权重变体或换执行端；`/api/upscale/workflows`、资源卡的工作流行与超分对话框都不再给平台缺口一个「安装」按钮。可靠性上按保守口径填声明：41 个工作流里只有 18 个能证明是 CUDA-only 的才标（TensorRT VAE、sageattention CUDA、Triton SolAttn、Windows PE 版 TE-Speed），其余留空。
 + [修复] 资源判定改以磁盘为准：执行端上报的模型清单与 5 秒目录扫描缓存只能用来补充相对路径/别名，不再单独把「文件已不存在」判成「已安装」。此前从磁盘删掉权重后**立刻**点安装，作业会返回「资源已齐全」`items: []`、进度 100%，磁盘上却什么都没有（重启执行端、等 loader 列表刷新后再点才会真下载）；现在删除后即刻安装会重新下载并落盘，文件确实在时仍然零下载（不发任何 HTTP 请求）。
 + [新增] 资源安装的第 0 步「只读清单」（`POST /api/resources/plan`）：先把要下的文件、来源、体积、落点路径与 sha 校验状态算出来给用户看，不下载、不写盘。清单里平台缺口单独列出、不计入待下载体积；只剩国外源的条目给出可读原因，不让一条不可下载的资源把整张清单打废。
 + [调整] 模型根解析按既定顺序收紧：用户显式指定 > Comfy Desktop 的 `modelsDirs` > Desktop 生成的 `instance-model-paths/*.yaml`（只读，绝不改写）> 执行端上报的 folder paths > `<comfyDir>/models`；`remote` 模式明确不可用。顺带修掉 Desktop 那份映射读不出来的问题——它生成的 yaml 键值都带引号（`'upscale_models': 'upscale_models/'`），只认裸键的解析器会把整份文件读成空对象，于是模型被装进 `<comfyDir>/models` 而执行端根本看不见。
