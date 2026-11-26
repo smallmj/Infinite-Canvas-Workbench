@@ -114,10 +114,17 @@ const NEUTRAL_TYPES = new Set(["checking", "offline", "unknown"]);
  *
  * 另外保留 `unknown`（扫描中、离线、不在快照里）—— 它不是第五种「缺口」，
  * 而是「还没有结论」，既不能算可用，也不能引导用户去装东西。
+ *
+ * 还有 `internal`：内部工具（3D 场景链的接缝修复这类）用户没有直接入口，
+ * 靠公开工作流间接触达，也不会有可安装项。它的不完整不是「用户该去装」，
+ * 报成资源缺口就是一条走到头的死路 —— 所以它自成一态，且没有下一步动作。
+ * 判定只看注册表的内部声明，不看 problems：内部工具即便自身齐全也不是用户可选项。
  */
 export function availabilityKind(status, problems = []) {
     const list = (Array.isArray(problems) ? problems : []).filter((problem) => problem && typeof problem === "object");
     const types = new Set(list.map((problem) => String(problem.type || "")));
+    // 内部身份优先于一切：检查中/离线也还是内部工具，不该掉回「可能有缺口」的解读。
+    if (status?.internal === true) return "internal";
     if (status?.checking === true || status?.stale === true) return "unknown";
     if (list.length && [...types].every((type) => NEUTRAL_TYPES.has(type))) return "unknown";
     if (status?.available === true) return "available";
@@ -128,7 +135,8 @@ export function availabilityKind(status, problems = []) {
     return "resource-gap";
 }
 
-// 每类缺口给一条不同的下一步。平台缺口永远不是「去资源中心装」。
+// 每类缺口给一条不同的下一步。平台缺口永远不是「去资源中心装」；
+// 内部工具连下一步都没有 —— 用户对它无能为力，界面也不该摆一个按钮。
 export function availabilityAction(kind) {
     if (kind === "resource-gap") return "install-resources";
     if (kind === "platform-gap") return "switch-backend";
