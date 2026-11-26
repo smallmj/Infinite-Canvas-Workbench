@@ -1766,13 +1766,18 @@ export function createResourceManager({
                 }
                 const availability = setup?.workflowStatus?.(workflowId) || { available: true, problems: [] };
                 const entry = registry?.resolve?.(workflowId);
+                // 内部工具（3D 场景链的接缝修复这类）缺的东西没有可安装来源：
+                // 它的行可以留（资源中心要知道谁依赖了什么），但绝不给安装入口 ——
+                // 一个点了注定失败的按钮比没有按钮更糟。
+                const internal = entry?.internal === true || availability.kind === "internal";
                 return {
                     id: workflowId,
                     label: entry?.label || entry?.name || workflowId,
                     available: availability.available !== false,
                     // 四态透到资源卡：平台缺口要把「安装」按钮换成「换后端」，两者不能共用一套动作。
-                    kind: availability.kind || null,
-                    action: availability.action ?? null,
+                    kind: internal ? "internal" : availability.kind || null,
+                    action: internal ? null : availability.action ?? null,
+                    internal,
                     requiresBackend: entry?.requiresBackend || null,
                     enabled: !workflowVisibility?.isHidden?.(workflowId),
                     modelVisible: entry?.hidden !== true,
@@ -1783,7 +1788,7 @@ export function createResourceManager({
                     resources: dependencyItems,
                     missing: missingItems.length,
                     missingSize: missingItems.reduce((sum, item) => sum + (item.size || 0), 0),
-                    installIds: [...installIds].filter((id) => needsInstall(byId.get(id))),
+                    installIds: internal ? [] : [...installIds].filter((id) => needsInstall(byId.get(id))),
                 };
             });
             const workflowMissingMap = new Map();

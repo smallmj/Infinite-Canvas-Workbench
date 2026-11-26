@@ -24,6 +24,15 @@ export function workflowAvailabilityProblem(setup, entry, { mode = "", allowUnav
     // 两类缺口给两条不同的路：资源缺口装得上；平台缺口装上也跑不了，
     // 只能换权重变体或换执行端 —— 这是 ADR 0002 要求的文案分叉。
     const kind = status.kind || "";
+    if (kind === "internal") {
+      // 内部工具（3D 场景链的接缝修复这类）缺的东西没有可安装来源：
+      // 让用户「去资源中心补齐」就是一条走到头的死路，只能如实说它没有用户入口。
+      return {
+        code: "workflow_internal",
+        message: `工作流 ${entry.name || entry.id} 是内部工具：${detail || "它依赖的内部节点尚未实现"}。它没有面向用户的入口，缺的项也没有可安装来源，装不上，不是让你去补装。`,
+        details: { workflowId: entry.id, kind, action: null, problems: status.problems || [] },
+      };
+    }
     if (kind === "platform-gap") {
       return {
         code: "workflow_platform_gap",

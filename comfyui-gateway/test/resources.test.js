@@ -2584,3 +2584,65 @@ test("a user alias resolved from a stale loader list is not present once the fil
         await fsp.rm(root, { recursive: true, force: true });
     }
 });
+
+// 内部工具的缺口不该被资源中心翻译成「装一下就好」：
+// 若某个资源包将来依赖了内部工作流，它的安装入口必须是空的、且不给安装动作。
+test("an internal workflow never becomes an installable row in the resource center", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-internal-workflow-test-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+    const index = {
+        schema: 1,
+        version: "internal-workflow-test",
+        packs: [{
+            id: "test",
+            family: "test",
+            tier: "standard",
+            resources: ["missing_weight"],
+            workflowDependencies: { internal: ["missing_weight"], public: ["missing_weight"] },
+            requirements: { vramFloorGb: 8, weightsGb: 10, ramBaseGb: 8, safety: 0.15, recommendVramGb: 12 },
+        }],
+        resources: [{
+            id: "missing_weight",
+            type: "model",
+            label: "缺失权重",
+            target: "diffusion_models/absent.safetensors",
+            size: 1024,
+            sources: [{ url: "https://example.invalid/absent.safetensors", label: "示例" }],
+        }],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: {
+            loaderOptions: () => ({}),
+            status: () => ({ comfyReachable: true }),
+            scan: async () => ({}),
+            workflowStatus: (id) => id === "internal"
+                ? { available: false, kind: "internal", action: null, problems: [{ type: "node", message: "缺少节点 InternalOnlyNode" }] }
+                : { available: false, kind: "resource-gap", action: "install-resources", problems: [{ type: "model", message: "缺少权重" }] },
+        },
+        registry: { resolve: (id) => ({ id, label: id, hidden: id === "internal", internal: id === "internal", variantLabels: {} }) },
+        logger: null,
+    });
+    try {
+        await manager.init();
+        const rows = manager.status().packs[0].workflowDependencies;
+        const internal = rows.find((row) => row.id === "internal");
+        assert.ok(internal, "内部工作流行仍要出现，资源中心才知道它被谁依赖");
+        assert.equal(internal.kind, "internal");
+        assert.equal(internal.action, null);
+        // 关键：没有可点的安装入口 —— 这就是死路的定义。
+        assert.deepEqual(internal.installIds, [], `内部工作流不该给出安装项：${internal.installIds.join(", ")}`);
+        // 对照：同一份依赖挂在公开工作流上时仍可安装。
+        const publicRow = rows.find((row) => row.id === "public");
+        assert.equal(publicRow.action, "install-resources");
+        assert.deepEqual(publicRow.installIds, ["missing_weight"]);
+    } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
