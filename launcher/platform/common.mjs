@@ -77,6 +77,56 @@ export function collectDescendants(rootPid, childrenOf) {
 }
 
 /**
+ * 画布端口被占用时的完整报错文案（纯函数，两个平台都能测）。
+ *
+ * 这里必须把三件事说全，否则用户只会看到「启动失败」然后自己去猜：
+ *   1. 谁占着（PID + 进程名）以及怎么收拾它；
+ *   2. 想换端口该怎么改（配置项 / 环境变量）；
+ *   3. 为什么默认不换端口 —— 工程数据在绑定 origin 的 IndexedDB 里，
+ *      换端口等于换一份库，用户会以为「我的工程不见了」。
+ *
+ * `strict` 只影响最后那段「确实需要旧行为」的逃生门要不要写出来。
+ */
+export function canvasPortConflictMessage({
+  port,
+  host = "127.0.0.1",
+  pids = [],
+  processNames = [],
+  platform = process.platform,
+  configPath = "",
+  strict = true,
+} = {}) {
+  const who = pids
+    .map((pid, index) => {
+      const name = processNames[index] || "";
+      return name ? `PID ${pid} (${name})` : `PID ${pid}`;
+    })
+    .join("、");
+  const firstPid = pids[0] || "";
+  const killHint = firstPid
+    ? platform === "win32"
+      ? `taskkill /PID ${firstPid} /T /F`
+      : `kill ${firstPid}`
+    : "";
+  const lines = [
+    `画布端口 ${port}（绑 ${host}）已被占用，启动器不会改用其他端口。`,
+    who ? `占用者：${who}` : "占用者：无法确定（端口被占用但查不到监听进程，可能属于其他用户）",
+    "为什么不能换端口：画布的工程数据存在浏览器的 IndexedDB 里，它按 origin（协议+主机+端口）隔离；",
+    "端口一变 origin 就变，用户看到的是「我的工程不见了」。",
+    killHint
+      ? `想让画布用 ${port}：结束占用者（${killHint}），或让那个程序换个端口，然后重新打开。`
+      : `想让画布用 ${port}：先腾出这个端口，然后重新打开。`,
+    `想换画布端口：把 launcher/config.json 的 canvasPort 改成空闲端口（或设环境变量 CANVAS_PORT=${port}），` +
+      "并接受此前的工程数据会留在旧端口下。",
+  ];
+  if (configPath) lines.push(`配置文件：${configPath}`);
+  if (strict) {
+    lines.push("确实需要「自动跳到下一个空闲端口」的旧行为：设 CANVAS_PORT_STRICT=0（或配置 strictCanvasPort: false）。");
+  }
+  return lines.join("\n");
+}
+
+/**
  * 解析 `vm_stat` 的读数为「已用 / 总量」。
  *
  * 不能用 os.freemem() 反推：macOS 把 inactive / speculative 这些**可回收**页

@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { installBundledNodes } from "./bootstrap-nodes.mjs";
 import { desktopAppSupportDir, desktopLaunchArgsFor } from "./comfy-launch-args.mjs";
+import { canvasPortConflictMessage } from "./platform/common.mjs";
 import {
   electronCandidates,
   extractArchive,
@@ -37,6 +38,7 @@ import {
   machineInfo,
   memoryUsage,
   openBrowser as platformOpenBrowser,
+  processNameOf as platformProcessNameOf,
   pythonCandidates as platformPythonCandidates,
   scriptCandidates as platformScriptCandidates,
   spawnOptions,
@@ -46,8 +48,41 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-const CONFIG_PATH = path.join(__dirname, "config.json");
-const LOG_PATH = path.join(__dirname, "launcher.log");
+
+/**
+ * 配置与日志落在哪。
+ *
+ * Windows 一直是「就在 launcher/ 里」，这一条不能改：升级补丁会整目录替换，
+ * 配置跟着走用户才不用重填。但 mac 的 `.app` 从下载目录双击时会触发 App
+ * Translocation，整个包挂在一个只读随机路径下，`launcher/` 写不进去。
+ *
+ * 所以只加一个出口：设了 LAUNCHER_STATE_DIR 就写那里（`.app` 的启动脚本设它），
+ * 没设就完全维持现状。空/相对路径一律忽略，避免在不同 cwd 下散落配置文件。
+ */
+export function launcherStateDir({ env = process.env, baseDir = __dirname, home = os.homedir() } = {}) {
+  const raw = String(env.LAUNCHER_STATE_DIR || "").trim();
+  if (raw) {
+    const expanded = raw.startsWith("~/") ? path.join(home, raw.slice(2)) : raw;
+    if (path.isAbsolute(expanded)) {
+      return {
+        dir: expanded,
+        configPath: path.join(expanded, "config.json"),
+        logPath: path.join(expanded, "launcher.log"),
+        overridden: true,
+      };
+    }
+  }
+  return {
+    dir: baseDir,
+    configPath: path.join(baseDir, "config.json"),
+    logPath: path.join(baseDir, "launcher.log"),
+    overridden: false,
+  };
+}
+
+const STATE_DIR = launcherStateDir();
+const CONFIG_PATH = STATE_DIR.configPath;
+const LOG_PATH = STATE_DIR.logPath;
 
 const ARGV = process.argv.slice(2);
 const DRY_RUN = ARGV.includes("--dry-run");
@@ -172,6 +207,8 @@ function loadConfig() {
   let created = false;
   let fileConfig = {};
   if (!fs.existsSync(CONFIG_PATH)) {
+    // 状态目录是 .app 指过来的，可能还不存在；launcher/ 里则一直存在。
+    if (STATE_DIR.overridden) fs.mkdirSync(STATE_DIR.dir, { recursive: true });
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2) + os.EOL, "utf8");
     created = true;
   } else {
@@ -190,6 +227,8 @@ function loadConfig() {
     gatewayPort: toPort(process.env.GATEWAY_PORT ?? merged.gatewayPort, DEFAULT_CONFIG.gatewayPort, "GATEWAY_PORT"),
     controlPort: toPort(process.env.LAUNCHER_CONTROL_PORT ?? merged.controlPort, DEFAULT_CONFIG.controlPort, "LAUNCHER_CONTROL_PORT"),
     canvasPort: toPort(process.env.CANVAS_PORT ?? merged.canvasPort, DEFAULT_CONFIG.canvasPort, "CANVAS_PORT"),
+    // 默认值按平台定（Windows 保持回退基线，mac 严格固定端口），解释见 resolveStrictCanvasPort。
+    strictCanvasPort: resolveStrictCanvasPort({ config: merged }),
     gatewayDir: path.resolve(ROOT, merged.gatewayDir || "comfyui-gateway"),
     canvasDist: path.resolve(ROOT, merged.canvasDist || path.join("infinite-canvas", "web", "dist")),
     comfyStartTimeoutSec: Number(merged.comfyStartTimeoutSec) > 0 ? Number(merged.comfyStartTimeoutSec) : 300,
@@ -346,10 +385,33 @@ async function detectGateway(cfg) {
   return null;
 }
 
+/**
+ * 端口上的东西到底是不是**我们自己的画布**。
+ *
+ * 只问「回没回 200」是不够的：随便一个本地开发服务器都会对 `/` 回 200 HTML，
+ * 于是启动器会把它当成「画布已在运行」直接接管 —— 用户打开的是别人的页面，
+ * 而真正的画布根本没起。strict 模式尤其不能这样：那等于换了一种「假装正常」。
+ *
+ * 判据用我们自己的静态服务才有的东西：`/config.js` 会返回
+ * `window.__RUNTIME_CONFIG__ = {...}`，里面写着自己的网关地址。
+ */
+export async function probeCanvasIdentity(url, { timeoutMs = 2500 } = {}) {
+  const base = String(url || "").replace(/\/+$/, "");
+  if (!base) return false;
+  const res = await httpGet(`${base}/config.js`, timeoutMs);
+  if (!res.ok) return false;
+  return /window\.__RUNTIME_CONFIG__\s*=\s*\{/.test(res.text) && res.text.includes("LOCAL_GATEWAY_URL");
+}
+
 async function detectCanvas(cfg) {
   const res = await httpGet(`${cfg.canvasUrl}/`, 2500);
-  if (res.ok) return { url: cfg.canvasUrl };
-  return null;
+  if (!res.ok) return null;
+  // 严格模式下必须先确认这是自己的画布，不能靠一个 200 就把别人的端口接管了。
+  if (cfg.strictCanvasPort === true && !(await probeCanvasIdentity(cfg.canvasUrl, { timeoutMs: 2500 }))) {
+    log(`端口 ${cfg.canvasPort} 上有服务在应答，但它不是本产品的画布（/config.js 不对），按「端口被占」处理。`, "WARN");
+    return null;
+  }
+  return { url: cfg.canvasUrl };
 }
 
 async function waitFor(label, probe, timeoutSec, { intervalMs = 3000, progressEveryMs = 15000 } = {}) {
@@ -578,9 +640,50 @@ export async function pickFreePort(ports, { listeners = listenerPids, logger = l
   return COMFY_PORT_FIRST;
 }
 
+/**
+ * 画布端口是否「严格」：被占用时绝不换端口。
+ *
+ * 为什么要有这个开关、以及默认值为什么按平台分：
+ *   - 画布的工程数据存在浏览器 IndexedDB 里，IndexedDB 按 origin 隔离。
+ *     换端口 = 换 origin = 换一份库，用户会以为工程丢了。
+ *   - 但 Windows 既有基线是「3000 被占就跳 3001」，这条不能动 —— 老用户
+ *     的环境里可能就是有别的程序占着 3000，突然启动失败是回归。
+ *   - 所以默认值必须让 Windows 保持现状（false），mac 的 `.app` 走 strict（true）：
+ *     `.app` 是这一轮才有的新入口，没有历史包袱，可以一开始就固定端口。
+ *
+ * 优先级：环境变量 CANVAS_PORT_STRICT > 配置项 strictCanvasPort > 平台默认。
+ * 只认明确写出来的值；写错了（"maybe"）不算，按平台默认走，由调用方记日志。
+ */
+export function resolveStrictCanvasPort({ platform = process.platform, config = {}, env = process.env } = {}) {
+  const fromEnv = parseStrictFlag(env.CANVAS_PORT_STRICT);
+  if (fromEnv !== null) return fromEnv;
+  // 配置里只认真正的布尔值：JSON 里手写 "false" 字符串很可能是笔误，
+  // 悄悄当成 false 会把「严格」关掉，那是很难查的一类问题。
+  if (typeof config.strictCanvasPort === "boolean") return config.strictCanvasPort;
+  return platform !== "win32";
+}
+
+/** 读一个开关值：认得出就返回 true/false，认不出返回 null。 */
+export function parseStrictFlag(raw) {
+  if (raw === undefined || raw === null) return null;
+  const value = String(raw).trim().toLowerCase();
+  if (!value) return null;
+  if (["1", "true", "on", "yes", "strict"].includes(value)) return true;
+  if (["0", "false", "off", "no", "loose"].includes(value)) return false;
+  return null;
+}
+
 // 3000 经常被 NEW API / 其他开发服务占着；画布不能因为一个端口就整体退出。
-async function listenCanvasServer(cfg, preferredPort) {
-  const ports = [preferredPort, ...Array.from({ length: 10 }, (_, index) => preferredPort + index + 1)];
+// 但 strict 下必须整体退出 —— 换端口会让工程数据「消失」（见 resolveStrictCanvasPort）。
+async function listenCanvasServer(
+  cfg,
+  preferredPort,
+  { listeners = listenerPids, processNameOf: nameOf = platformProcessNameOf, logger = log } = {}
+) {
+  const strict = cfg.strictCanvasPort === true;
+  const ports = strict
+    ? [preferredPort]
+    : [preferredPort, ...Array.from({ length: 10 }, (_, index) => preferredPort + index + 1)];
   let lastError = null;
   for (const port of ports) {
     const server = createCanvasServer(cfg);
@@ -596,6 +699,26 @@ async function listenCanvasServer(cfg, preferredPort) {
       /* 监听失败时 server 可能还没打开 */
     }
     if (error.code !== "EADDRINUSE") break;
+    if (strict) {
+      // 端口被占：查清是谁占的再报错，别只丢一个 EADDRINUSE 给用户。
+      const pids = listeners(port);
+      const names = pids.map((pid) => nameOf(pid));
+      const conflict = new Error(
+        canvasPortConflictMessage({
+          port,
+          host: cfg.canvasHost || "127.0.0.1",
+          pids,
+          processNames: names,
+          platform: process.platform,
+          configPath: CONFIG_PATH,
+          strict: true,
+        })
+      );
+      conflict.code = "CANVAS_PORT_IN_USE";
+      conflict.port = port;
+      conflict.pids = pids;
+      throw conflict;
+    }
   }
   throw lastError || new Error("画布端口不可用");
 }
@@ -2239,6 +2362,14 @@ async function main() {
       try {
         listen = await listenCanvasServer(cfg, cfg.canvasPort);
       } catch (error) {
+        if (error.code === "CANVAS_PORT_IN_USE") {
+          // strict：一个字都不换端口。整段原因/占用者/改法都在 message 里，
+          // 这里只补一行「启动器到此为止」，免得用户以为后面还会自己起来。
+          for (const line of String(error.message).split("\n")) log(line, "ERROR");
+          log("画布端口固定，启动器退出（未启动任何残留进程）。", "ERROR");
+          await shutdown(1);
+          return;
+        }
         log(`画布静态服务启动失败：${error.message}`, "ERROR");
         await shutdown(1);
         return;
