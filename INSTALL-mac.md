@@ -86,3 +86,11 @@ ComfyUI 与它的模型目录不受影响。
 - 启动器日志：`~/Library/Application Support/Infinite Canvas Workbench/launcher/launcher.log`
 - 启动脚本自己的输出：`~/Library/Application Support/Infinite Canvas Workbench/launcher.out`
 - 双击没反应：多半是启动失败但没弹窗，先看上面两个日志。
+
+## 排查：启动失败时看到的那段提示
+
+弹窗与终端里会直接给出这一次失败的原因（端口被占、日志位置等）。如果还看不出，
+按提示里的「完整日志」路径打开 `launcher.log`。
+
+同一份日志是**追加**写的，里面会有历史的失败记录；弹窗只摘「这一次运行」新增
+的那一段，所以不要把历史条目当成刚刚发生的原因。
