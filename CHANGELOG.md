@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-+ [新增] 工作流可用性从三态扩成四态，并把「缺资源」与「这台机器跑不了」分开：注册表声明 `requiresBackend`（`cuda`/`mps`/`cpu`/`any`）与可选 `minMemoryGb`，运行时用执行端自己上报的 `/system_stats`（`system.os`、`devices[].type`、`devices[].vram_total`）对账，两者不匹配即**平台缺口**，缺节点/权重仍是**资源缺口**，文件已落盘但未加载仍是**待重启**。任一方向没有数据就不下结论——未知绝不写成缺口。
++ [修复] 内部工具不再被呈现成「缺节点、去装」：`image-scene3d-seam`（Qwen 接缝带修复）缺的 `TaiYangH3ActivationChunk` 与 `TESpeedQwenImage21` 在整个仓库与随包节点里 **0 命中**（随包 `resources/index.json` 的 `provides` 里也没有），资源中心因此没有任何可安装项——旧行为把它报成 `resource-gap`／「去资源中心安装」，点进去无货可装。现在它是第五种呈现态 **internal**：注册表新增显式 `internal: true` 声明，`availabilityKind` 优先于一切 problems 返回 `internal`、`availabilityAction` 给 `null`（既不装也不换后端），`/api/setup/status` 的 `missing.*` 与 `counts` 一如既往把它排除在外，资源中心即便有包依赖它也不给安装按钮。**不删除、不下架**：`POST /v1/images/scene3d` 仍 `registry.resolve(SCENE3D_SEAM_ID)`（行为未变，内部链路照常），公开入口 `image-scene-3d` 仍可见可勾选。之所以不补节点：无实现来源，且不允许伪造。
++ [新增] 工作流可用性从三态扩成四态（内部工具另计，见上条）：把「缺资源」与「这台机器跑不了」分开：注册表声明 `requiresBackend`（`cuda`/`mps`/`cpu`/`any`）与可选 `minMemoryGb`，运行时用执行端自己上报的 `/system_stats`（`system.os`、`devices[].type`、`devices[].vram_total`）对账，两者不匹配即**平台缺口**，缺节点/权重仍是**资源缺口**，文件已落盘但未加载仍是**待重启**。任一方向没有数据就不下结论——未知绝不写成缺口。
 + [调整] 两类缺口的文案与动作分叉：资源缺口引导去资源中心安装；平台缺口写明「需要什么 / 实际是什么」，并明说装资源没用，只能换权重变体或换执行端；`/api/upscale/workflows`、资源卡的工作流行与超分对话框都不再给平台缺口一个「安装」按钮。可靠性上按保守口径填声明：41 个工作流里只有 18 个能证明是 CUDA-only 的才标（TensorRT VAE、sageattention CUDA、Triton SolAttn、Windows PE 版 TE-Speed），其余留空。
 + [修复] 资源判定改以磁盘为准：执行端上报的模型清单与 5 秒目录扫描缓存只能用来补充相对路径/别名，不再单独把「文件已不存在」判成「已安装」。此前从磁盘删掉权重后**立刻**点安装，作业会返回「资源已齐全」`items: []`、进度 100%，磁盘上却什么都没有（重启执行端、等 loader 列表刷新后再点才会真下载）；现在删除后即刻安装会重新下载并落盘，文件确实在时仍然零下载（不发任何 HTTP 请求）。
 + [新增] 资源安装的第 0 步「只读清单」（`POST /api/resources/plan`）：先把要下的文件、来源、体积、落点路径与 sha 校验状态算出来给用户看，不下载、不写盘。清单里平台缺口单独列出、不计入待下载体积；只剩国外源的条目给出可读原因，不让一条不可下载的资源把整张清单打废。
