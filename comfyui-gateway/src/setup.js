@@ -851,10 +851,15 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
                     const anyTierAvailable = Object.values(tierStatus).some((tier) => tier.available);
                     const available = runtimeProblems.length === 0 && (baseAvailable || anyVariantAvailable || anyTierAvailable);
                     const variants = Object.fromEntries(Object.entries(variantStatus).map(([mode, list]) => [mode, { available: list.length === 0, problems: list }]));
-                    // 四态由 problems 类型派生，不另存一份会漂移的状态机。
-                    const kind = availabilityKind({ available }, unique);
-                    nextAvailability.set(entry.id, { available, kind, action: availabilityAction(kind), problems: unique, variants, tiers: tierStatus, precision });
-                    if (entry.hidden) continue;
+                    // 四态由 problems 类型派生，不另存一份会漂移的状态机；
+                    // 唯一例外是内部工具——它由注册表声明，不看 problems。
+                    // 它的不完整不是「用户该去装」，报成资源缺口就是死路。
+                    const internal = entry.internal === true;
+                    const kind = availabilityKind({ available, internal }, unique);
+                    nextAvailability.set(entry.id, { available, kind, action: availabilityAction(kind), internal, problems: unique, variants, tiers: tierStatus, precision });
+                    // 用户面无入口的条目（hidden）不进模型清单、不进缺口统计；
+                    // 内部工具还有一层：连「装一下就好」的缺口语义都不给。
+                    if (entry.hidden || internal) continue;
                     for (const problem of unique) {
                         if (problem.type === "model") missingModels.add(problem.message);
                         if (problem.type === "node") missingNodes.add(problem.message);

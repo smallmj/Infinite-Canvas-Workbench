@@ -143,10 +143,11 @@ test("every class named as CUDA-only evidence is actually shipped in resources",
   );
 });
 
-// #16 的回归点：这条工作流缺的是两个没装的节点（TaiYangH3ActivationChunk、
-// TESpeedQwenImage21），属于装得上就修得好的资源缺口。它曾在 MPS 上被判成
-// platform-gap，直接劝退 mac 用户 —— 用真实注册表数据钉住这个结论。
-test("the seam-repair workflow is a resource gap on MPS, not a platform gap", async () => {
+// #16 的回归点：它曾在 MPS 上被判成 platform-gap，直接劝退 mac 用户——而它缺的
+// 根本不是一个「后端」问题：两个节点（TaiYangH3ActivationChunk、TESpeedQwenImage21）
+// 与 CUDA 无关。这里用真实注册表数据钉住「它没有平台声明」。
+// （它不是资源缺口而是内部工具，见文件末尾 #17 的用例。）
+test("the seam-repair workflow declares no backend, so MPS never produces a platform gap for it", async () => {
   const registry = await readJson("registry.json");
   const entry = registry.workflows.find((item) => item.id === "image-scene3d-seam");
   assert.ok(entry, "image-scene3d-seam 应该在注册表里");
@@ -157,4 +158,27 @@ test("the seam-repair workflow is a resource gap on MPS, not a platform gap", as
   assert.deepEqual(platformProblems(entry, mpsRuntime), [], "MPS 上不该因为后端类型报案：它缺的是没装的节点，不是 CUDA");
   // 反向也钉住：它确实没有平台声明，而不是换了个说法继续声明。
   assert.equal(normalizeBackend(entry.requiresBackend), "any");
+});
+
+// #17 的落点：seam 缺的两个节点（TaiYangH3ActivationChunk、TESpeedQwenImage21）
+// 在整个仓库与随包节点里 0 命中，资源中心也就没有可安装项。所以它不是「装一下就好」
+// 的资源缺口，而是内部工具：保留 workflow 与注册（3D 场景链要 resolve 它），
+// 但不以「缺节点、去装」的形态出现在用户面前。
+test("the seam-repair workflow is an internal tool, not a user-installable resource gap", async () => {
+  const registry = await readJson("registry.json");
+  const entry = registry.workflows.find((item) => item.id === "image-scene3d-seam");
+  assert.ok(entry, "image-scene3d-seam 应该在注册表里");
+  assert.equal(entry.internal, true, "seam 是内部工具，必须显式声明 internal");
+  assert.equal(entry.hidden, true, "内部工具同时没有用户入口");
+
+  // 3D 场景的公开入口仍然指向它：删掉/下架会直接砸掉 /v1/images/scene3d。
+  const publicEntry = registry.workflows.find((item) => item.id === "image-scene-3d");
+  assert.ok(publicEntry && publicEntry.hidden !== true, "公开的 3D 场景入口必须保持可见");
+
+  // 它缺的两个节点在随包产物里确实找不到 —— 这正是不能补、只能按内部工具呈现的原因。
+  const index = await readJson(path.join("..", "resources", "index.json"));
+  const provided = new Set((index.resources || []).flatMap((resource) => resource.provides || []));
+  const classes = new Set(Object.values(await readJson(entry.file)).map((node) => node.class_type));
+  const unshippable = ["TaiYangH3ActivationChunk", "TESpeedQwenImage21"].filter((name) => classes.has(name) && !provided.has(name));
+  assert.deepEqual(unshippable, ["TaiYangH3ActivationChunk", "TESpeedQwenImage21"], "这两个节点应仍在 seam 工作流里，且仍无随包实现");
 });
