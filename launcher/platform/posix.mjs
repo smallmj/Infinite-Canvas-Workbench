@@ -25,6 +25,21 @@ export function listenerPids(port) {
   return parseLsofPids(result.stdout);
 }
 
+/**
+ * 某个 PID 的可执行文件名，只用于报错文案（「3000 被谁占用」要能说出是谁）。
+ * 拿不到就返回空串 —— 宁可少写一个名字，也不编一个。
+ */
+export function processNameOf(pid) {
+  const value = String(pid || "").trim();
+  if (!/^\d+$/.test(value)) return "";
+  const result = spawnSync("ps", ["-p", value, "-o", "comm="], { encoding: "utf8", timeout: 3000 });
+  if (result.status !== 0) return "";
+  const text = String(result.stdout || "").trim();
+  if (!text) return "";
+  // `ps -o comm=` 给的是完整路径或命令名，只留最后一段。
+  return path.basename(text);
+}
+
 /* ------------------------------------------------------------------ 进程树 */
 
 /** 一次性读出 pid/ppid 表，避免为每个节点各跑一次 ps。 */

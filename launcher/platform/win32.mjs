@@ -21,6 +21,24 @@ export function listenerPids(port) {
   return parseNetstatPids(netstat.stdout, port);
 }
 
+/**
+ * 某个 PID 的进程名，只用于报错文案。Windows 走 `tasklist /FI`，
+ * 读不懂输出就返回空串（宁可少写一个名字，也不编一个）。
+ */
+export function processNameOf(pid) {
+  const value = String(pid || "").trim();
+  if (!/^\d+$/.test(value)) return "";
+  const result = spawnSync("tasklist", ["/FI", `PID eq ${value}`, "/FO", "CSV", "/NH"], {
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+  });
+  if (result.status !== 0) return "";
+  // CSV 首列形如 `"node.exe","1234",...`。
+  const match = String(result.stdout || "").match(/^"([^"]+)"/m);
+  return match ? match[1] : "";
+}
+
 /* ------------------------------------------------------------------ 进程树 */
 
 /**

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
++ [新增] mac 安装包：`tools/build-mac-app.mjs` 产出可直接双击的 `.app` 与 `.dmg`（零第三方依赖，只用系统 plutil / hdiutil / ditto）。启动脚本起 `launcher/start.mjs` 后由启动器开默认浏览器；自带 arm64 Node 运行时（`--node` / `ICW_NODE_BIN` / `--node-cache` 里已解压的官方 tarball，都没有才退回宿主 node 并标注「仅结构验证」；`--fetch-node` 才联网并校验 SHASUMS256）。打包时预解压网关依赖，首次启动不往包里写任何字节。不做签名与公证，首次需右键 → 打开，随包附 `INSTALL-mac.md`。
++ [修复] 画布端口被占时**不再静默换端口**（仅限 `strictCanvasPort` 生效的平台）：查清占用者 PID 与进程名后报错退出，错误信息写全「谁占着 / 怎么收拾 / 想换该怎么改」。画布工程存在绑定 origin 的 IndexedDB 里，换端口等于换库，用户会以为「我的工程不见了」。Windows 默认仍为 `false`（保持既有 3000→3010 顺延，行为一行未改），mac 的 `.app` 显式 `true`；开关优先级 `CANVAS_PORT_STRICT` > 配置项 `strictCanvasPort` > 平台默认。
++ [修复] strict 下不再把陌生程序当成「画布已在运行」：端口上随便一个本地开发服务器都会对 `/` 回 200，旧逻辑据此直接接管，用户打开的是别人的页面。现在读 `/config.js` 里的 `__RUNTIME_CONFIG__` 认自己的画布，认不出就当端口被占处理。
++ [修复] mac 的 `.app` 从「下载」里双击时 Gatekeeper 会触发 App Translocation、整个包只读，启动器的 `config.json` 与日志写不进去。新增 `LAUNCHER_STATE_DIR` 把配置/日志/网关 data 挪到 `~/Library/Application Support/`；不设该变量时行为完全不变（Windows 基线）。
++ [修复] `.app` 启动脚本的三处缺陷（都只有真跑一遍才会暴露）：`$STATUS）` 这类「变量名紧贴全角标点」在 UTF-8 locale 下被 bash 解析成变量 `STATUS?` 而报 unbound variable；报错弹窗会阻塞脚本（没人点就退不掉）；失败提示只截日志尾部、把上一次的占用者 PID 当成这一次的。现在变量统一写成 `${VAR}`、弹窗后台起且 3 秒强杀、只摘本次运行新追加段落里的 ERROR 行。
 + [修复] 内部工具不再被呈现成「缺节点、去装」：`image-scene3d-seam`（Qwen 接缝带修复）缺的 `TaiYangH3ActivationChunk` 与 `TESpeedQwenImage21` 在整个仓库与随包节点里 **0 命中**（随包 `resources/index.json` 的 `provides` 里也没有），资源中心因此没有任何可安装项——旧行为把它报成 `resource-gap`／「去资源中心安装」，点进去无货可装。现在它是第五种呈现态 **internal**：注册表新增显式 `internal: true` 声明，`availabilityKind` 优先于一切 problems 返回 `internal`、`availabilityAction` 给 `null`（既不装也不换后端），`/api/setup/status` 的 `missing.*` 与 `counts` 一如既往把它排除在外，资源中心即便有包依赖它也不给安装按钮。**不删除、不下架**：`POST /v1/images/scene3d` 仍 `registry.resolve(SCENE3D_SEAM_ID)`（行为未变，内部链路照常），公开入口 `image-scene-3d` 仍可见可勾选。之所以不补节点：无实现来源，且不允许伪造。
 + [新增] 工作流可用性从三态扩成四态（内部工具另计，见上条）：把「缺资源」与「这台机器跑不了」分开：注册表声明 `requiresBackend`（`cuda`/`mps`/`cpu`/`any`）与可选 `minMemoryGb`，运行时用执行端自己上报的 `/system_stats`（`system.os`、`devices[].type`、`devices[].vram_total`）对账，两者不匹配即**平台缺口**，缺节点/权重仍是**资源缺口**，文件已落盘但未加载仍是**待重启**。任一方向没有数据就不下结论——未知绝不写成缺口。
 + [调整] 两类缺口的文案与动作分叉：资源缺口引导去资源中心安装；平台缺口写明「需要什么 / 实际是什么」，并明说装资源没用，只能换权重变体或换执行端；`/api/upscale/workflows`、资源卡的工作流行与超分对话框都不再给平台缺口一个「安装」按钮。可靠性上按保守口径填声明：41 个工作流里只有 18 个能证明是 CUDA-only 的才标（TensorRT VAE、sageattention CUDA、Triton SolAttn、Windows PE 版 TE-Speed），其余留空。

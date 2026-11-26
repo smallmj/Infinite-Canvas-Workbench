@@ -59,3 +59,7 @@ comfyui-gateway/workflows/h3-fast-draft.json
 __pycache__/
 *.pyc
 infinite-canvas/web/dist/config.js
+
+# mac 打包产物与本地运行时缓存（不进仓库：产物用 tools/build-mac-app.mjs 现场生成）
+dist/
+.cache/node/

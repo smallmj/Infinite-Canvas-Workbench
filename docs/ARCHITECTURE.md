@@ -60,7 +60,7 @@ flowchart LR
 11. 显式关闭语义（2026-10-29 补齐）：`sessions.js` 在 `status()` 中返回 `startedAt`/`closedAt`（此前只删会话、不记录关闭时间，导致启动器 `closedAt` 判定永远为假、自动退出实际不生效）；网关重启后 `startedAt` 变化会让启动器重置 `seen`，重新等待画布心跳。旧配置里残留的 15s 默认值会按 30s 处理，需要 15s 可显式设 `CANVAS_IDLE_GRACE_SEC=15`。
 12. 状态条数据：`GET /api/system/stats` 由网关调 `nvidia-smi`（8s 超时，`System32` 兜底）；显卡满载导致读取超时时沿用上次读数并标记 `gpuStale`，界面注明「读取超时，显示上次读数」，不再变成「显存 --」。ComfyUI 离线时状态条显示「ComfyUI 离线 · 点击修复」，弹窗内可重新检测或一键重启。
 13. 生成执行：`runWorkflow` 捕获 `OutOfMemory` 后调 `/free`（unload_models + free_memory）并重试一次，仍失败返回 `comfy_out_of_memory` 中文可行动提示；扩图/重绘强制单张、outpaint 采样按显存/配置封顶（默认 4MP）；视频超分按显存分档收敛（≤18GB 1024/1，≤26GB 1280/2）；插帧输出帧率 = 源 fps × 倍率。
-14. 画布端口：默认 3000，被占用时自动尝试 3001–3010；`/config.js` 由启动器动态生成，`npm run build` 清空 dist 也不会丢网关地址。启动器识别 python 时覆盖 `python_embeded / python / env/python / env/Scripts / ..\python` 等整合包布局，并实际执行 `python -c` 探活。
+14. 画布端口：默认 3000。被占用时**是否**往下试 3001–3010 由 `strictCanvasPort` 决定（环境变量 `CANVAS_PORT_STRICT` 优先，其次配置文件，最后按平台默认）：Windows 默认 `false`（保持既有的自动顺延行为，这是唯一回归基线），其他平台默认 `true`。`true` 时不换端口、查清占用者后报错退出 —— 工程数据存在绑定 origin 的 IndexedDB 里，换端口等于换库、用户会以为「我的工程不见了」。`/config.js` 由启动器动态生成，`npm run build` 清空 dist 也不会丢网关地址。启动器识别 python 时覆盖 `python_embeded / python / env/python / env/Scripts / ..\python` 等整合包布局，并实际执行 `python -c` 探活。
 15. 多机访问（v0.22.2）：`launcher/config.json` 新增 `allowLan`、`canvasHost`、`gatewayHost`、`gatewayPublicHost`、`corsOrigins`，默认仍只绑 `127.0.0.1`；非回环监听必须显式 `allowLan: true`，否则启动器拒绝启动。内部健康检查/旧端口代理始终走 `127.0.0.1`，`gatewayPublicHost` 只写入前端运行时网关地址；`gatewayHost` 非回环时设置 `ALLOW_REMOTE=1` 并透传 `CORS_ORIGINS`。放开绑定后仍无内置鉴权（除非另设 `GATEWAY_TOKEN`），只限可信内网；更新器保护 `web/dist/config.js` 不被补丁覆盖。
 ## 5. 生成链路
 

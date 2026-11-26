@@ -103,6 +103,8 @@
 ## 9. 打包与发版
 
 - `.app`：`Contents/MacOS/` 内 shell 启动脚本 → 自带 arm64 Node → 起 launcher → `open` 默认浏览器；固定 3000 端口，被占则明确报错。
+- 端口严格性按平台给默认值（`strictCanvasPort`）：**Windows 保持 `false`**（即既有的 3000→3010 顺延，唯一回归基线不能动），mac 的 `.app` 显式 `true`。画布工程在绑定 origin 的 IndexedDB 里，换端口等于换库。实现见 `launcher/start.mjs` 的 `resolveStrictCanvasPort` 与 `launcher/platform/common.mjs` 的 `canvasPortConflictMessage`。
+- 打包脚本 `tools/build-mac-app.mjs`：`.app` 用系统 plutil/hdiutil/ditto，自带运行时优先取 `--node` / `ICW_NODE_BIN` / `--node-cache` 里已解压的官方 tarball，都没有才退回宿主 node 并标注「仅结构验证」（`--fetch-node` 才联网并校验 SHASUMS256）；打包时预解压 `gateway-deps.zip`，首次启动不往包里写字节。
 - 更新：`ditto`/`tar` 原子替换（沿用 `.update` / `.update-backup` 语义），helper 进程重新拉起；不签名不公证，首次右键打开，写进说明。
 - 清单：`update.json` schema 不动；新增 `update-mac.json`（版本号一致，指向 dmg 与 mac patch）。
 - CI：`windows-latest` + `macos-latest`，跑 launcher 与网关的 `node --test`，并安装 bun 跑画布用例。
