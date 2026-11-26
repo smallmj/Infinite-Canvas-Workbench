@@ -4388,6 +4388,7 @@
       "description": "QwenImage 2.1 turbo int8，6 步/CFG1，修 1536×2816 接缝带。",
       "file": "image-scene3d-seam.json",
       "hidden": true,
+      "internal": true,
       "bindings": {
         "strip": {
           "node": "4",

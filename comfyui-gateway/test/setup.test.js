@@ -673,3 +673,68 @@ test("workflowStatus marks the pre-scan state as checking and unavailable", asyn
     await fsp.rm(dataDir, { recursive: true, force: true });
   }
 });
+
+// 内部工具（hidden + internal）不能只在「不进 model 计数」上被处理：
+// 它缺的节点没有任何可安装来源，所以它的缺口既不能进 missing.nodes，
+// 也不能被 /api/workflows 报成 resource-gap（那等于让用户去装一个拿不到的东西）。
+// 对照：同样是 hidden、但确有资源包覆盖的工具（含超分卡），其缺口仍要如实统计。
+test("an internal tool is reported as internal and never counted as a user-facing resource gap", async () => {
+  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "setup-internal-tool-"));
+  const internalTool = {
+    ...entry,
+    id: "image-internal-tool",
+    name: "image-internal-tool",
+    hidden: true,
+    internal: true,
+    category: null,
+    baseModels: undefined,
+    workflow: {
+      1: { class_type: "UNETLoader", inputs: { unet_name: "internal_only_weights.safetensors" } },
+      2: { class_type: "TESpeedQwenImage21", inputs: { model: ["1", 0] } },
+    },
+  };
+  const publicTool = {
+    ...entry,
+    id: "image-public-tool",
+    name: "image-public-tool",
+    hidden: true,
+    category: "upscale",
+    baseModels: undefined,
+    workflow: { 1: { class_type: "UpscaleModelLoader", inputs: { model_name: "definitely_absent_upscaler.pth" } } },
+  };
+  const entries = [internalTool, publicTool];
+  const manager = createSetupManager({
+    config: { dataDir, comfyUrl: "http://127.0.0.1:1", comfyWorkflowsDir: "", maxWorkflowBytes: 1024 * 1024 },
+    registry: {
+      list: () => entries.map((item) => ({ id: item.id })),
+      resolve: (id) => entries.find((item) => item.id === id) || null,
+      scan: async () => ({ imported: 0 }),
+      reloadIfChanged: () => {},
+    },
+    comfy: {
+      systemStats: async () => ({}),
+      objectInfo: async () => ({ UpscaleModelLoader: { input: { required: { model_name: [["real_esrgan_x2plus.pth"]] } } } }),
+    },
+    logger: null,
+    mainModelFile: () => "",
+  });
+  try {
+    await manager.scan();
+    const internalStatus = manager.workflowStatus(internalTool.id);
+    assert.equal(internalStatus.kind, "internal", "内部工具要自成一态，不能冒充资源缺口");
+    assert.equal(internalStatus.action, null, "内部工具没有可给用户的下一步");
+    // 内部工具真正的缺项仍然如实放在 problems 里（给运维/诊断看），只是不再驱动用户动线。
+    assert.ok(internalStatus.problems.some((problem) => problem.type === "node"));
+
+    // 用户面的缺口统计与清单：内部工具一条都不许进。
+    const missingNodes = manager.state.missing.nodes;
+    assert.equal(missingNodes.some((message) => /TESpeedQwenImage21/.test(message)), false, `missing.nodes 不该收内部工具的节点：${missingNodes.join(" | ")}`);
+    assert.equal(missingNodes.some((message) => /internal_only_weights/.test(message)), false);
+
+    // hidden 但不 internal 的工具（超分卡）照旧如实统计，不能借这次改动一起洗掉。
+    assert.equal(manager.workflowStatus(publicTool.id).kind, "resource-gap");
+    assert.ok(manager.workflowStatus(publicTool.id).problems.some((problem) => /definitely_absent_upscaler/.test(problem.message)));
+  } finally {
+    await fsp.rm(dataDir, { recursive: true, force: true });
+  }
+});

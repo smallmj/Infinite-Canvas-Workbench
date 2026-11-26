@@ -131,3 +131,22 @@ test("each state carries its own next action, and a platform gap never points at
   assert.equal(availabilityAction("restart-needed"), "restart-comfy");
   assert.equal(availabilityAction("unknown"), null);
 });
+
+// 内部工具（如 3D 场景链里的接缝修复）：用户没有直接入口，靠公开工作流间接触达，
+// 也永远不会有「装一下就好」的安装项。把它报成资源缺口就是在指一条死路。
+test("an internal tool never reads as an installable resource gap", () => {
+  const problems = [{ type: "node", message: "缺少节点 TESpeedQwenImage21（节点 12）" }];
+  const kind = availabilityKind({ available: false, internal: true }, problems);
+  assert.equal(kind, "internal");
+  // 内部工具没有「下一步」可给：既不能去装，也不能换后端。
+  assert.equal(availabilityAction(kind), null);
+  // 同一份 problems 换掉内部身份就仍是资源缺口：内部身份是唯一差异。
+  assert.equal(availabilityKind({ available: false }, problems), "resource-gap");
+  assert.equal(availabilityAction("resource-gap"), "install-resources");
+});
+
+test("an internal tool that happens to be complete is not reported as available to users", () => {
+  // 内部工具即便自身齐全，也不该被当成一张「可用模型卡」：它没有用户入口。
+  assert.equal(availabilityKind({ available: true, internal: true }, []), "internal");
+  assert.equal(availabilityAction("internal"), null);
+});

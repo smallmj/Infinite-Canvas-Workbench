@@ -30,6 +30,8 @@ const REGISTRY = {
     { id: "image-any-probe", name: "image-any-probe", type: "image", file: "probe-any.json" },
     // 放大工具走的是另一条出口（/api/upscale/workflows），必须表达同一套四态。
     { id: "image-seedvr2-probe", name: "image-seedvr2-probe", type: "image", category: "upscale", file: "probe-any.json", requiresBackend: "cuda" },
+    // 内部工具：用户没有直接入口，靠公开工作流间接触达；它缺的节点没有任何可安装来源。
+    { id: "image-internal-probe", name: "image-internal-probe", type: "image", file: "probe-internal.json", hidden: true, internal: true },
   ],
 };
 
@@ -80,6 +82,13 @@ before(async () => {
   await fsp.writeFile(path.join(workflows, "registry.json"), JSON.stringify(REGISTRY, null, 2));
   await fsp.writeFile(path.join(workflows, "probe-cuda-only.json"), JSON.stringify(missingWeights, null, 2));
   await fsp.writeFile(path.join(workflows, "probe-any.json"), JSON.stringify(missingWeights, null, 2));
+  // 内部工具缺的是一个「随包也不存在」的节点：装无可装，这正是死路的形状。
+  const internalOnly = {
+    "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "internal_only_weights.safetensors" } },
+    "2": { class_type: "InternalOnlyNode", inputs: { model: ["1", 0] } },
+    "3": { class_type: "SaveImage", inputs: { images: ["2", 0], filename_prefix: "mock" } },
+  };
+  await fsp.writeFile(path.join(workflows, "probe-internal.json"), JSON.stringify(internalOnly, null, 2));
 });
 
 after(async () => {
@@ -164,4 +173,32 @@ test("the upscale listing exposes the same state machine", async () => {
   assert.equal(entry.kind, "platform-gap");
   assert.equal(entry.action, "switch-backend");
   assert.equal(entry.requiresBackend, "cuda");
+});
+
+// 内部工具走的是「公开工作流间接触达」的路：它必须仍在注册表里、仍能被 resolve，
+// 但用户面的入口不该把它摆成一张「缺资源、去装」的卡片。
+test("an internal workflow stays resolvable but is never presented as an installable gap", async () => {
+  await mount({ system: { os: "posix" }, devices: [{ type: "mps", name: "mps (mock)", vram_total: 64 * GiB }] });
+  const list = await workflows();
+  const internal = list.find((item) => item.id === "image-internal-probe");
+  assert.ok(internal, "内部工作流仍要出现在列表里，内部链路按 id resolve 它");
+  assert.equal(internal.hidden, true);
+  assert.equal(internal.enabled, false, "内部工作流不是用户可勾选的模型项");
+  assert.equal(internal.availability.kind, "internal");
+  assert.equal(internal.availability.action, null, "内部工具不给「去装」或「换后端」的下一步");
+
+  // 对照：普通工作流缺同样的权重时仍是资源缺口，动作仍是安装。
+  const publicEntry = list.find((item) => item.id === "image-any-probe");
+  assert.equal(publicEntry.availability.kind, "resource-gap");
+  assert.equal(publicEntry.availability.action, "install-resources");
+});
+
+test("the missing-node statistics never count an internal tool's unshippable nodes", async () => {
+  await mount({ system: { os: "posix" }, devices: [{ type: "mps", name: "mps (mock)", vram_total: 64 * GiB }] });
+  const response = await fetch(`${baseUrl}/api/setup/status`);
+  assert.equal(response.status, 200);
+  const status = (await response.json()).status;
+  const all = JSON.stringify(status.missing || {});
+  assert.equal(all.includes("InternalOnlyNode"), false, `内部工具缺的节点不该进缺失统计：${all}`);
+  assert.equal(all.includes("internal_only_weights"), false);
 });

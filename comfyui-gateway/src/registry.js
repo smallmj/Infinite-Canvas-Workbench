@@ -336,6 +336,10 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
       description: entry.description || "",
       category: entry.category || null,
       hidden: entry.hidden === true,
+      // 内部工具：保留 workflow 与注册（内部链路要 resolve 到它），但没有用户入口，
+      // 也不该被资源中心当成「装一下就好」的卡片。hidden 单独不够表达这件事——
+      // 超分卡这类工具也 hidden，可它们的缺口是真能装上的。
+      internal: entry.internal === true,
       file: entry.file,
       bindings: entry.bindings || {},
       defaults: entry.defaults || {},
