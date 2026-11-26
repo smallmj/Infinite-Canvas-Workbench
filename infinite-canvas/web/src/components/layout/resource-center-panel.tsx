@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useResourceCapability } from "@/components/layout/use-resource-capability";
-import { availabilityBadge } from "@/lib/canvas/platform-availability";
+import { availabilityBadge, workflowRowInstallable, workflowRowState } from "@/lib/canvas/platform-availability";
 
 import {
     cancelResourceJob,
@@ -85,6 +85,8 @@ const copyByLocale = {
         workflowMismatch: "模型名未匹配",
         workflowResourceGap: "缺资源",
         workflowPlatformGap: "这台机器跑不了",
+        workflowInternal: "内部工具",
+        workflowInternalHint: "内部工具，没有直接入口；由公开功能在内部调用，不需要单独补装。",
         workflowEnabled: "启用",
         workflowDisabled: "已屏蔽",
         canvasEntry: "画布入口",
@@ -197,6 +199,8 @@ const copyByLocale = {
         workflowMismatch: "Model name not matched",
         workflowResourceGap: "Missing resources",
         workflowPlatformGap: "Not supported here",
+        workflowInternal: "Internal tool",
+        workflowInternalHint: "Internal tool with no direct entry; used by a public feature. Nothing to install separately.",
         workflowEnabled: "Enabled",
         workflowDisabled: "Hidden",
         canvasEntry: "Canvas entry",
@@ -1027,23 +1031,29 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                                 {workflowDependencies.map((workflow, index) => {
                                                     const workflowExpanded = expandedWorkflows.has(workflow.id);
                                                     // 四态徽章由网关判定：资源缺口指向安装，平台缺口指向换后端。
-                                                    const badge = availabilityBadge({ available: workflow.available, kind: workflow.kind, action: workflow.action, requiresBackend: workflow.requiresBackend, problems: workflow.problems });
-                                                    // 平台缺口优先于「缺 N」：后端不对时，装完也还是跑不了。
+                                                    const badge = availabilityBadge({ available: workflow.available, kind: workflow.kind, action: workflow.action, internal: workflow.internal, requiresBackend: workflow.requiresBackend, problems: workflow.problems });
+                                                    // 顺序在纯函数里定：内部工具优先于「缺失 N」，平台缺口同理。
+                                                    // 排错顺序的话，内部工具会渲染成橙色的「缺 N 项，去装」—— 正是要消灭的死路。
+                                                    const rowState = workflowRowState({ available: workflow.available, kind: workflow.kind, internal: workflow.internal, missing: workflow.missing, problems: workflow.problems });
                                                     const workflowTag =
-                                                        badge.kind === "platform-gap"
-                                                            ? <Tag color="red">{copy.workflowPlatformGap}{badge.requirement ? ` · ${badge.requirement}` : ""}</Tag>
-                                                            : workflow.missing
-                                                                ? <Tag color="orange">{copy.missing} {workflow.missing}</Tag>
-                                                                : badge.kind === "available"
-                                                                    ? <Tag color="green">{copy.workflowReady}</Tag>
-                                                                    : badge.kind === "restart-needed"
-                                                                        ? <Tag color="gold">{copy.workflowRestart}</Tag>
-                                                                        : badge.kind === "resource-gap"
-                                                                            ? <Tag color="orange">{copy.workflowResourceGap}</Tag>
-                                                                            : <Tag color="gold">{copy.workflowMismatch}</Tag>;
+                                                        rowState === "internal"
+                                                            ? <Tag color="gold">{copy.workflowInternal}</Tag>
+                                                            : rowState === "platform-gap"
+                                                                ? <Tag color="red">{copy.workflowPlatformGap}{badge.requirement ? ` · ${badge.requirement}` : ""}</Tag>
+                                                                : rowState === "missing"
+                                                                    ? <Tag color="orange">{copy.missing} {workflow.missing}</Tag>
+                                                                    : rowState === "available"
+                                                                        ? <Tag color="green">{copy.workflowReady}</Tag>
+                                                                        : rowState === "restart-needed"
+                                                                            ? <Tag color="gold">{copy.workflowRestart}</Tag>
+                                                                            : rowState === "resource-gap"
+                                                                                ? <Tag color="orange">{copy.workflowResourceGap}</Tag>
+                                                                                : <Tag color="gold">{copy.workflowMismatch}</Tag>;
                                                     const problemText = workflow.problems.map((problem) => problem.message).filter(Boolean).join("；");
-                                                    // 平台缺口不提供「安装」入口：装了也跑不了，只给换后端的那句话。
-                                                    const platformGap = badge.kind === "platform-gap";
+                                                    // 内部工具与平台缺口都不提供「安装」入口。
+                                                    const installable = workflowRowInstallable(workflow);
+                                                    const platformGap = rowState === "platform-gap";
+                                                    const internalTool = rowState === "internal";
                                                     return (
                                                         <div
                                                             key={workflow.id}
@@ -1111,9 +1121,11 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                                                     {!workflow.available && problemText ? (
                                                                         <div className="mt-1 text-[10px] leading-4 text-amber-600 dark:text-amber-400">{problemText}</div>
                                                                     ) : null}
-                                                                    {platformGap ? (
+                                                                    {internalTool ? (
+                                                                        <div className="mt-2 text-[10px] leading-4 text-stone-500 dark:text-stone-400">{copy.workflowInternalHint}</div>
+                                                                    ) : platformGap ? (
                                                                         <div className="mt-2 text-right text-[10px] font-medium text-rose-600 dark:text-rose-400">{badge.actionLabel}</div>
-                                                                    ) : workflow.installIds.length ? (
+                                                                    ) : installable ? (
                                                                         <div className="mt-2 flex justify-end">
                                                                             <Button size="small" icon={<Download className="size-3.5" />} onClick={() => void startInstall({ ids: workflow.installIds })} disabled={installBlocked || Boolean(job && job.status === "running")}>
                                                                                 {copy.installWorkflow}

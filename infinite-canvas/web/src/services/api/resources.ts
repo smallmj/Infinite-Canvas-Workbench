@@ -92,6 +92,8 @@ export type WorkflowDependency = {
     // 四态与下一步动作由网关判定：resource-gap 装得上，platform-gap 换后端。
     kind?: string | null;
     action?: string | null;
+    // 内部工具：用户没有直接入口，缺的东西也没有可安装项，installIds 必为空。
+    internal?: boolean;
     requiresBackend?: string | null;
     enabled?: boolean;
     modelVisible?: boolean;
