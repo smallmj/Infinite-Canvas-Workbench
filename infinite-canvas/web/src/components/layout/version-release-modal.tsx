@@ -3,6 +3,8 @@ import { GithubOutlined } from "@ant-design/icons";
 import { App, Button, Modal, Tag, Timeline } from "antd";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+
+import { updateCopyKeys } from "@/lib/update-copy";
 import { useVersionCheck } from "@/hooks/use-version-check";
 import { LOCAL_ONLY } from "@/constant/app-mode";
 import { APP_VERSION, GITHUB_REPO_URL } from "@/constant/env";
@@ -31,10 +33,12 @@ export function VersionReleaseModal({ className, style }: VersionReleaseModalPro
     const { open, setOpen, openReleaseModal, latestVersion, releases, checking, hasNewVersion, skippedVersion, skipUpdate, checkLatestRelease, updateInfo, applyResult, applying, applyUpdate } =
         useVersionCheck();
 
+    const copy = updateCopyKeys(updateInfo);
+
     const confirmApply = () => {
         modal.confirm({
             title: t("version.applyConfirmTitle"),
-            content: t("version.applyConfirmContent"),
+            content: t(copy.confirm),
             okText: t("version.apply"),
             cancelText: t("common.cancel"),
             onOk: async () => {
@@ -110,7 +114,7 @@ export function VersionReleaseModal({ className, style }: VersionReleaseModalPro
                 ) : null}
                 {applyResult?.ok ? (
                     <div className="mb-4 rounded-lg border border-green-200 bg-green-50 p-3 text-xs leading-5 text-stone-700 dark:border-green-900/60 dark:bg-green-950/30 dark:text-stone-200">
-                        <div>{applyResult.message || t("version.applySuccess")}</div>
+                        <div>{applyResult.message || t(copy.success)}</div>
                         {applyResult.launcherChanged ? <div>{t("version.launcherChanged")}</div> : null}
                         {applyResult.installRequired ? <div>{t("version.installRequired")}</div> : null}
                     </div>

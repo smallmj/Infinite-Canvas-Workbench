@@ -502,6 +502,8 @@ export default {
         applying: "更新中...",
         applyConfirmTitle: "应用更新",
         applyConfirmContent: "将执行 git pull --ff-only 更新应用文件；不会修改 launcher/config.json、网关任务数据和 ComfyUI。更新后需要重启 start-local.bat。",
+        applyConfirmContentMac: "将原地更新应用文件：只替换 .app 里的程序文件，不重下整包；工作台会自动退出并重新打开。你的工程、配置与 ComfyUI 资源都不会被改动。",
+        applySuccessMac: "更新完成，工作台正在重新打开…",
         applySuccess: "更新完成，请重启 start-local.bat",
         applyFailed: "更新失败",
         installRequired: "依赖有变化，请先在 comfyui-gateway 运行 npm install，再重启。",
