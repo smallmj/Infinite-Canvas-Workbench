@@ -2108,6 +2108,23 @@ export function createResourceManager({
     function updateJob(job) {
         job.updatedAt = nowIso();
         job.restartRequired = Boolean(job.items?.some((item) => item.restartRequired));
+        // 任务级平台缺口 = 开任务时就被挡在门外的那批（platformGaps）+ 跑到一半
+        // 发现「装上了但加载不了」而回滚的那批（item.platformGap）。
+        // 两者对用户是同一句话：这台机器跑不了它，重试没有意义。
+        const skipped = (job.skippedPlatformGaps || []).map((entry) => ({ ...entry, kind: "platform" }));
+        const fromItems = (job.items || [])
+            .filter((item) => item.platformGap)
+            .map((item) => ({
+                id: item.id,
+                label: item.label || item.id,
+                kind: item.platformGap.kind || "platform",
+                reason: item.platformGap.reason || item.error || "",
+                hint: item.hint || "",
+                rolledBack: item.status === "error",
+            }));
+        const merged = new Map();
+        for (const entry of [...skipped, ...fromItems]) merged.set(entry.id, entry);
+        job.platformGaps = [...merged.values()];
         jobs.set(job.id, job);
         while (jobs.size > JOB_LIMIT) {
             const oldest = [...jobs.keys()].find((id) => jobs.get(id)?.status !== "running");
@@ -2157,6 +2174,7 @@ export function createResourceManager({
                 platformGap: item.platformGap || undefined,
             })),
             platformGaps: job.platformGaps || [],
+            skippedPlatformGaps: job.skippedPlatformGaps || [],
         };
     }
 
@@ -2225,6 +2243,7 @@ export function createResourceManager({
                 },
                 items: (entry.items || []).map((item) => ({ ...item })),
                 platformGaps: entry.platformGaps || [],
+                skippedPlatformGaps: entry.skippedPlatformGaps || [],
                 controllers: new Map(),
             };
             jobs.set(job.id, job);
@@ -3465,14 +3484,22 @@ export function createResourceManager({
         inventoryCache.clear();
         clearExtraModelPathsCache();
         if (job.status === "running") {
-            const failed = job.items.filter((item) => item.status === "error").length;
+            const failedItems = job.items.filter((item) => item.status === "error");
+            const failed = failedItems.length;
             const hinted = job.items.some((item) => item.status === "error" && item.hint);
+            // 「联网失败可以重试」与「这台机器跑不了」是两句不同的话。
+            // 只报「N 项失败，用备用源重试」会把用户送进一个注定失败的重试循环。
+            const gaps = failedItems.filter((item) => item.platformGap).length + (job.skippedPlatformGaps || []).length;
             job.status = failed ? "error" : "done";
             job.message = failed
-                ? hinted
-                    ? `${failed} 项失败，其中本机编译失败，请按提示交给 AI Agent 处理`
-                    : `${failed} 项失败，请查看日志或用备用源重试`
-                : "资源已就绪";
+                ? gaps && gaps === failed + (job.skippedPlatformGaps || []).length
+                    ? `${gaps} 项在当前平台不可用（已跳过或回滚），重试不会改变结果`
+                    : hinted
+                      ? `${failed} 项失败，其中本机编译失败，请按提示交给 AI Agent 处理`
+                      : `${failed} 项失败，请查看日志或用备用源重试`
+                : gaps
+                  ? `资源已就绪（${gaps} 项在当前平台不可用，已跳过）`
+                  : "资源已就绪";
             job.error = failed ? "部分资源安装失败" : "";
         }
         updateJob(job);
@@ -3775,6 +3802,8 @@ export function createResourceManager({
             controllers: new Map(),
             error: "",
             // 被平台缺口挡在外面的条目：明确列出来，别让「已齐全」听起来像都装好了。
+            // 单独存一份，updateJob 会把它们与运行期发现的缺口合并成 job.platformGaps。
+            skippedPlatformGaps: skippedGaps,
             platformGaps: skippedGaps,
         };
         updateJob(job);
