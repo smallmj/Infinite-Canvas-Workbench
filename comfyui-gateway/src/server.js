@@ -1170,7 +1170,13 @@ export async function createGatewayApp(overrides = {}) {
       if (!ids.length && !packs.length) throw new Error("请选择要安装的资源或功能包");
       res.json({ ok: true, job: resources.install({ ids, packs }) });
     } catch (error) {
-      res.status(400).json({ ok: false, error: { message: error.message } });
+      // 余量不足是「环境条件不满足」，不是请求写错了：409 + 结构化差额，
+      // 界面上要能直接说「还差 11.8GB」而不是把 400 当参数错误去修。
+      const status = Number(error?.status) || 400;
+      res.status(status).json({
+        ok: false,
+        error: { message: error.message, code: error?.code || undefined, disk: error?.disk || undefined },
+      });
     }
   });
 

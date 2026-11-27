@@ -255,7 +255,10 @@ test("a failed node install removes the extraction scratch directory", async () 
     }
 });
 
-test("an out-of-space preflight is refused with the size, before writing", async () => {
+// #8 把这条预检从「下载时逐个文件」提前到「开任务之前」：用户点的是一次装齐，
+// 装到第四个才发现装不下等于白等。断言因此从「job 里的 item 报错」变成「install 直接拒绝」，
+// 但拦住的时机更强——一个 job 都不该被创建出来。
+test("an out-of-space preflight is refused with the size, before writing or creating a job", async () => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), "clean-space-"));
     const comfy = path.join(root, "ComfyUI");
     try {
@@ -277,10 +280,16 @@ test("an out-of-space preflight is refused with the size, before writing", async
             ],
         };
         const manager = await makeManager({ index, comfyDir: comfy, root });
-        const job = manager.install({ ids: ["huge-file"] });
-        const finished = await waitForJob(manager, job.id);
-        assert.equal(finished.status, "error");
-        assert.match(finished.items[0].error, /磁盘空间/);
+        assert.throws(
+            () => manager.install({ ids: ["huge-file"] }),
+            (error) => {
+                assert.match(error.message, /磁盘空间/);
+                // 说明差多少，而不是只说「空间不足」。
+                assert.match(error.message, /还差/);
+                assert.ok(error.disk?.shortfallBytes > 0);
+                return true;
+            },
+        );
         // 连 .part 都不该创建。
         assert.deepEqual(await listAll(path.join(comfy, "models", "vae")), []);
     } finally {

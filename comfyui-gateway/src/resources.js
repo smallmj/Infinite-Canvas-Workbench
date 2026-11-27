@@ -82,6 +82,16 @@ function readJson(file) {
     }
 }
 
+// 面向用户的体积文案。GB 保留一位、MB/字节不保留小数，
+// 这样「还差 11.0 GB」这种句子里不会出现无意义的精度。
+function formatByteSize(bytes) {
+    const value = Math.max(0, Number(bytes) || 0);
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+    if (value >= 1024 ** 2) return `${Math.round(value / 1024 ** 2)} MB`;
+    if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+    return `${Math.round(value)} B`;
+}
+
 function targetParts(target) {
     const parts = String(target || "").replace(/\\/g, "/").split("/").filter(Boolean);
     if (!parts.length || parts.some((part) => part === ".." || part === ".")) throw new Error(`非法资源路径：${target}`);
@@ -622,6 +632,10 @@ export function createResourceManager({
     platform = () => process.platform,
     // 节点装后 import 复验用的解释器：执行端自己的那个。空串表示解析不到。
     nodePython = null,
+    // 目标目录的可用字节数。注入是为了让「差多少」这件事可测：
+    // 真机上造不出一个「刚好差 11GB」的文件系统，而这条断言正是本工单的核心。
+    // 返回 null / undefined 表示测不出来（不是 0）——那样的话不许假装够。
+    freeBytes = null,
 } = {}) {
     const indexPath = config.resourcesIndexPath || path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
@@ -2335,9 +2349,18 @@ export function createResourceManager({
         await assertWritable(path.dirname(target));
         const sources = installSources(resource, allowOverseas?.());
         if (resource.size) {
+            // 与开任务前的预检同一套口径（同一个系数、同一种说法）：
+            // 两处不一致会让用户先看到「够」再看到「不够」。
             const free = await fsp.statfs(path.dirname(target)).catch(() => null);
-            if (free && free.bavail * free.bsize < resource.size * 1.05) {
-                throw new Error(`磁盘空间不足：需要约 ${(resource.size / 1024 ** 3).toFixed(1)}GB`);
+            const need = Math.round(Number(resource.size) * DISK_SAFETY_FACTOR);
+            if (free && free.bavail * free.bsize < need) {
+                const shortfall = need - Math.round(free.bavail * free.bsize);
+                const error = new Error(
+                    `磁盘空间不足：这个文件要 ${formatByteSize(resource.size)}（盘上需 ${formatByteSize(need)}），` +
+                        `目标盘只剩 ${formatByteSize(free.bavail * free.bsize)}，还差 ${formatByteSize(shortfall)}。`,
+                );
+                error.code = "insufficient_disk_space";
+                throw error;
             }
         }
         let lastError = null;
@@ -3222,6 +3245,94 @@ export function createResourceManager({
 
     let activeJob = null;
 
+    // 下载盘余量预检的保守系数：解压、临时 .part、节点 scratch 都要地方。
+    // 这个数原本只活在下载那一处；现在提前到开任务之前，两处必须同一个值，
+    // 否则用户会看到「清单说够」然后「下载说不够」。
+    const DISK_SAFETY_FACTOR = 1.05;
+
+    // 可用字节。注入优先（测试要能造出「刚好差一截」的盘），否则问文件系统。
+    //
+    // 注入函数返回 null 表示「读不出来」（不是 0）；此时不许当成够。
+    // 用同步 statfs 是刻意的：`plan()` 是只读清单，调用方（含 HTTP 路由）把它当
+    // 一次同步取值来用；为了一个数字把整条链路改成 async 会波及所有既有调用点。
+    function freeBytesAt(dir) {
+        if (typeof freeBytes === "function") {
+            const injected = freeBytes(dir);
+            return injected === null || injected === undefined ? null : Math.max(0, Number(injected));
+        }
+        if (freeBytes !== null && freeBytes !== undefined) return Math.max(0, Number(freeBytes));
+        try {
+            const statfs = fs.statfsSync(dir);
+            return Math.max(0, Number(statfs.bavail) * Number(statfs.bsize));
+        } catch {
+            return null;
+        }
+    }
+
+    // 把「要下多少 / 要占多少 / 剩多少 / 差多少」算成一组数字。
+    //
+    // 为什么都要：「空间不足」是一句正确的废话，用户没法据此行动。
+    // 差 200MB 的人会去删一个缓存，差 120GB 的人会去换盘——判据就是这个差值。
+    // 每个落点单独算：一次安装可能跨两个盘（模型盘 + 插件盘），按最小值判。
+    function diskHeadroomFor(entries) {
+        const requiredBytes = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.size) || 0), 0);
+        if (!requiredBytes) return { checked: true, ok: true, requiredBytes: 0, reserveBytes: 0, freeBytes: null, shortfallBytes: 0, message: "" };
+        // 下载量是用户看到的「要下多少」；盘上真实占用还要算上解压与 .part 的余量。
+        const reserveBytes = Math.round(requiredBytes * DISK_SAFETY_FACTOR);
+        const dirs = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        let free = null;
+        for (const dir of dirs) {
+            const value = freeBytesAt(dir);
+            // 一个落点测不出来时不当成够：宁可少报，不可虚报。
+            if (value === null) {
+                free = null;
+                break;
+            }
+            free = free === null ? value : Math.min(free, value);
+        }
+        if (free === null) {
+            return {
+                checked: false,
+                ok: true,
+                requiredBytes,
+                reserveBytes,
+                freeBytes: null,
+                shortfallBytes: 0,
+                message: "无法读取目标磁盘的剩余空间（statfs 失败），本次没有做余量预检。",
+            };
+        }
+        const shortfallBytes = Math.max(0, reserveBytes - free);
+        return {
+            checked: true,
+            ok: shortfallBytes === 0,
+            requiredBytes,
+            reserveBytes,
+            freeBytes: free,
+            shortfallBytes,
+            dirs,
+            factor: DISK_SAFETY_FACTOR,
+            message:
+                shortfallBytes === 0
+                    ? ""
+                    : `磁盘空间不足：这次要下 ${formatByteSize(requiredBytes)}（盘上需 ${formatByteSize(reserveBytes)}），` +
+                      `目标盘只剩 ${formatByteSize(free)}，还差 ${formatByteSize(shortfallBytes)}。`,
+        };
+    }
+
+    function diskHeadroomError(headroom) {
+        const error = new Error(headroom.message);
+        error.status = 409;
+        error.code = "insufficient_disk_space";
+        // 结构化一份：界面要拿它排版，不该去正则里抠数字。
+        error.disk = {
+            requiredBytes: headroom.requiredBytes,
+            freeBytes: headroom.freeBytes,
+            shortfallBytes: headroom.shortfallBytes,
+            targets: headroom.dirs || [],
+        };
+        return error;
+    }
+
     /**
      * 只读清单：不下载、不写盘，把「这次安装会做什么」先算出来给用户看。
      *
@@ -3291,6 +3402,7 @@ export function createResourceManager({
             });
         }
         const writableRoots = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        const disk = diskHeadroomFor(entries);
         return {
             ok: true,
             root,
@@ -3305,6 +3417,8 @@ export function createResourceManager({
             platformGaps: gaps,
             totalBytes,
             totalLabel: totalBytes ? `${(totalBytes / 1024 ** 3).toFixed(2)} GB` : "0",
+            // 装之前的三个数字：要下多少、盘上还剩多少、差多少。
+            disk,
             shaVerified: shaCount,
             shaMissing: entries.length - shaCount,
             targets: writableRoots,
@@ -3351,6 +3465,25 @@ export function createResourceManager({
                 // Dependencies are added by selectResources; keep the bake queued.
             }
             missing.push(resource);
+        }
+        // 余量预检在**开任务之前**做完。
+        //
+        // 放在这里而不是沿用下载时的单文件检查，是因为用户点的是「一次装齐」：
+        // 逐个文件检查意味着他已经等了二十分钟、装完前三个，才在第四个上撞墙。
+        // 一次算总数、一次拒绝，并且把差额说清楚。
+        if (missing.length) {
+            const headroom = diskHeadroomFor(
+                missing.map((resource) => {
+                    let target = "";
+                    try {
+                        target = targetPath(resource, root);
+                    } catch {
+                        target = "";
+                    }
+                    return { target, size: Number(resource.size) || 0 };
+                }),
+            );
+            if (!headroom.ok) throw diskHeadroomError(headroom);
         }
         const job = {
             id: `res_${crypto.randomBytes(6).toString("hex")}`,
