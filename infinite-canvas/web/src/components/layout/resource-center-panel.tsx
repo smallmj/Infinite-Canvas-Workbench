@@ -677,22 +677,31 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
             if (!restIds.length) return;
             nextInput = { ...input, ids: restIds };
         }
+        // 装之前先把清单算出来：余量不足时网关会在这里给出「还差多少」，
+        // 而不是等用户点完安装、等了几分钟才在某个大文件上失败。
+        //
+        // 清单失败不阻断安装：它是**建议性**的一道门，硬门在 install 那一侧
+        // （网关同样算一遍并 409 拒绝）。用 plan 失败去拦人，等于让一次网络抖动
+        // 变成「装不了」。
+        setPlanPending(true);
+        let planned: ResourcePlan | null = null;
         try {
-            // 装之前先把清单算出来：余量不足时网关会在这里返回「还差多少」，
-            // 而不是等用户点完安装、等了几分钟才在某个大文件上失败。
-            setPlanPending(true);
-            const planned = await fetchResourcePlan(nextInput);
+            planned = await fetchResourcePlan(nextInput);
             setPlan(planned);
+        } catch {
+            setPlan(null);
+        } finally {
             setPlanPending(false);
-            const disk = summarizeDisk(planned.disk);
-            if (disk.blocked) {
-                message.error(disk.text);
-                return;
-            }
+        }
+        const disk = summarizeDisk(planned?.disk);
+        if (disk.blocked) {
+            message.error(disk.text);
+            return;
+        }
+        try {
             const next = await installResources(nextInput);
             watchJob(next);
         } catch (installError) {
-            setPlanPending(false);
             showError(installError);
         }
     };
