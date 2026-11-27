@@ -2138,6 +2138,8 @@ export function createResourceManager({
             // 重放字符串 id 让 selectResources 做它本来就在做的依赖闭包与退休过滤。
             ids: Array.isArray(job.request?.ids) ? job.request.ids : job.items.map((item) => item.id),
             packs: Array.isArray(job.request?.packs) ? job.request.packs : [],
+            workflows: Array.isArray(job.request?.workflows) ? job.request.workflows : [],
+            optionalIds: Array.isArray(job.request?.optionalIds) ? job.request.optionalIds : [],
             items: (job.items || []).map((item) => ({
                 id: item.id,
                 label: item.label || item.id,
@@ -2215,7 +2217,12 @@ export function createResourceManager({
                 createdAt: entry.createdAt || nowIso(),
                 updatedAt: entry.updatedAt || nowIso(),
                 error: entry.error || "",
-                request: { ids: entry.ids || [], packs: entry.packs || [] },
+                request: {
+                    ids: entry.ids || [],
+                    packs: entry.packs || [],
+                    workflows: entry.workflows || [],
+                    optionalIds: entry.optionalIds || [],
+                },
                 items: (entry.items || []).map((item) => ({ ...item })),
                 platformGaps: entry.platformGaps || [],
                 controllers: new Map(),
@@ -2347,15 +2354,54 @@ export function createResourceManager({
         return problems;
     }
 
-    function selectResources({ ids = [], packs = [] } = {}) {
-        const selected = new Set();
+    // 一个工作流 id 背后的功能包与硬依赖。
+    //
+    // 用户的入口是「工作流」，功能的单位是「包」。两者必须能对上：
+    // 包里的 workflowDependencies 就是那个对应关系；只在 pack.workflows 里
+    // 出现、没有依赖条目的工作流，退化成「这个包除可选资源以外的全部资源」。
+    function workflowSelection(workflowId) {
+        const id = String(workflowId || "");
+        const found = { pack: null, required: [], optional: [] };
+        for (const pack of index?.packs || []) {
+            if (!pack || typeof pack !== "object") continue;
+            const deps = pack.workflowDependencies || {};
+            const declared = Object.prototype.hasOwnProperty.call(deps, id);
+            const listed = Array.isArray(pack.workflows) && pack.workflows.includes(id);
+            if (!declared && !listed) continue;
+            found.pack = pack;
+            const optional = new Set((pack.optionalResources || []).filter((entry) => !isRetiredResourceId(entry)));
+            const ids = declared
+                ? (deps[id] || [])
+                : // 没有依赖声明：按包内容取，可选资源仍要用户自己勾。
+                  (pack.resources || []).filter((entry) => !optional.has(entry));
+            found.required = ids.filter((entry) => !isRetiredResourceId(entry));
+            found.optional = [...optional];
+            break;
+        }
+        return found;
+    }
+
+    /**
+     * 一次选择的完整展开结果。
+     *
+     * 与 `selectResources` 的差别只在**分组**：同一个资源可能既是某个工作流的
+     * 硬依赖、又出现在某个包的可选清单里。分组的口径是「对这次选择而言」——
+     * 硬依赖永远算 required（可选被硬依赖了就不再可选），剩下的才算 optional。
+     */
+    function resolveSelection({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
+        const required = new Set();
         const add = (id) => {
             const resource = resourceById(id);
             if (!resource) throw new Error(`资源不存在：${id}`);
-            selected.add(id);
+            required.add(String(id));
             for (const dependency of resource.requires || []) add(dependency);
         };
         for (const id of ids) add(String(id));
+        for (const workflowId of workflows) {
+            const found = workflowSelection(workflowId);
+            if (!found.pack) throw new Error(`工作流不存在或没有声明资源依赖：${workflowId}`);
+            for (const id of found.required) add(id);
+        }
         for (const packId of packs) {
             const pack = index?.packs?.find((item) => item.id === packId);
             if (!pack) throw new Error(`功能包不存在：${packId}`);
@@ -2364,6 +2410,31 @@ export function createResourceManager({
                 if (isRetiredResourceId(id)) continue;
                 add(id);
             }
+        }
+        // 可选集合：本次涉及的工作流/包声明出来的可选资源，减去已经是硬依赖的那些。
+        const optional = new Set();
+        const packsInvolved = new Set();
+        for (const workflowId of workflows) {
+            const found = workflowSelection(workflowId);
+            if (found.pack) packsInvolved.add(found.pack.id);
+        }
+        for (const packId of packs) packsInvolved.add(String(packId));
+        for (const packId of packsInvolved) {
+            const pack = index?.packs?.find((item) => item.id === packId);
+            for (const id of pack?.optionalResources || []) {
+                if (isRetiredResourceId(id)) continue;
+                if (required.has(String(id))) continue;
+                optional.add(String(id));
+            }
+        }
+        // 用户勾了的可选资源：进安装清单，但**分组仍是可选**——
+        // 把它改判成硬依赖会让界面显示「这个工作流必须装它」，那是错的。
+        const requestedOptional = new Set();
+        for (const id of optionalIds) {
+            if (!resourceById(id)) throw new Error(`资源不存在：${id}`);
+            requestedOptional.add(String(id));
+            optional.delete(String(id));
+            for (const dependency of resourceById(id).requires || []) add(dependency);
         }
         // Dependencies first so bake jobs can run after their inputs.
         const ordered = [];
@@ -2375,8 +2446,21 @@ export function createResourceManager({
             for (const dependency of resource?.requires || []) visit(dependency);
             ordered.push(resource);
         };
-        for (const id of selected) visit(id);
-        return ordered;
+        for (const id of required) visit(id);
+        for (const id of requestedOptional) visit(id);
+        const optionalList = [...optional].filter((id) => resourceById(id) && !required.has(id) && !requestedOptional.has(id));
+        return {
+            requiredIds: [...required].filter((id) => resourceById(id)),
+            optionalIds: optionalList,
+            requestedOptionalIds: [...requestedOptional],
+            // plan 要展示全部（含默认不选的可选）；install 只跑 required + 勾选的。
+            displayOrdered: [...ordered, ...optionalList.map((id) => resourceById(id)).filter(Boolean)],
+            ordered,
+        };
+    }
+
+    function selectResources(options = {}) {
+        return resolveSelection(options).ordered;
     }
 
     function throwIfCanceled(signal) {
@@ -3497,9 +3581,14 @@ export function createResourceManager({
      * 落到哪里、有没有 sha 校验，再决定是否落盘。体积是估算的最大值，
      * 不是承诺值：来源顺序会变，但不会比它更大。
      */
-    function plan({ ids = [], packs = [] } = {}) {
+    function plan({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
-        const selected = selectResources({ ids, packs });
+        const selection = resolveSelection({ ids, packs, workflows, optionalIds });
+        // 清单展示 required + optional 全部；体积与余量只算**这次真的会装**的
+        // （硬依赖 + 用户勾了的可选），否则默认不选的东西会把「要下多少」虚高。
+        const selected = selection.displayOrdered;
+        const requiredSet = new Set(selection.requiredIds);
+        const selectedSet = new Set([...selection.requiredIds, ...selection.requestedOptionalIds]);
         const root = comfyRoot();
         const entries = [];
         const gaps = [];
@@ -3528,12 +3617,18 @@ export function createResourceManager({
                 targetError = error.message;
             }
             const size = Number(resource.size) || 0;
-            totalBytes += size;
-            if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            const isSelected = selectedSet.has(resource.id);
+            if (isSelected) {
+                totalBytes += size;
+                if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            }
             entries.push({
                 id: resource.id,
                 label: resource.label || resource.id,
                 type: resource.type || "model",
+                // 分组对「这次选择」成立：硬依赖永远 required，其余才算 optional。
+                group: requiredSet.has(resource.id) ? "required" : "optional",
+                selected: isSelected,
                 target,
                 targetError,
                 size,
@@ -3559,7 +3654,7 @@ export function createResourceManager({
             });
         }
         const writableRoots = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
-        const disk = diskHeadroomFor(entries);
+        const disk = diskHeadroomFor(entries.filter((entry) => entry.selected));
         return {
             ok: true,
             root,
@@ -3579,19 +3674,29 @@ export function createResourceManager({
             shaVerified: shaCount,
             shaMissing: entries.length - shaCount,
             targets: writableRoots,
+            // 两组：required 默认全选，optional 默认不选。
+            // 界面直接渲染这两个数组，不需要自己拿 group 字段再分一次类。
+            requiredIds: entries.filter((entry) => entry.group === "required").map((entry) => entry.id),
+            optionalIds: entries.filter((entry) => entry.group === "optional").map((entry) => entry.id),
+            groups: {
+                required: entries.filter((entry) => entry.group === "required"),
+                optional: entries.filter((entry) => entry.group === "optional"),
+            },
+            workflows: workflows.map(String),
             allowOverseas: Boolean(allowOverseas?.()),
             mode: connectionMode?.() || "",
         };
     }
 
-    function install({ ids = [], packs = [] } = {}) {
+    function install({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
         // 取消仅表示不再开始新项；activeJob 必须保留到异步下载/解压/清理收尾完成。
         if (activeJob) {
             const finishing = activeJob.status === "canceled" ? "，上一任务正在取消并清理临时文件" : "";
             throw new Error(`已有安装任务在进行中（${activeJob.items.filter((item) => item.status !== "done").length} 项未完成）${finishing}，请稍候`);
         }
-        const selected = selectResources({ ids, packs });
+        const selection = resolveSelection({ ids, packs, workflows, optionalIds });
+        const selected = selection.ordered;
         const root = comfyRoot();
         const missing = [];
         const skippedGaps = [];
@@ -3645,9 +3750,14 @@ export function createResourceManager({
         const job = {
             id: `res_${crypto.randomBytes(6).toString("hex")}`,
             status: "running",
-            // 原始请求要留下：重启后按同一组 id 重新选资源（索引可能换过版本），
+            // 原始请求要留下：重启后按同一组参数重新选资源（索引可能换过版本），
             // 比重放一份旧的依赖快照更准。
-            request: { ids: [...ids].map(String), packs: [...packs].map(String) },
+            request: {
+                ids: [...ids].map(String),
+                packs: [...packs].map(String),
+                workflows: [...workflows].map(String),
+                optionalIds: [...optionalIds].map(String),
+            },
             message: missing.length ? "安装中" : "资源已齐全",
             createdAt: nowIso(),
             updatedAt: nowIso(),
