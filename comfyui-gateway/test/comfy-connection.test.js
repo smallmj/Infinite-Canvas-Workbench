@@ -247,6 +247,76 @@ test("connection config rejects an unknown mode instead of silently accepting it
   });
 });
 
+// 全新安装：从来没有选过模式。空模式是既有语义（交给能力矩阵按所有权推断），
+// 不是非法值——把它当非法值就是把「第一次打开产品」这条路堵死。
+test("a fresh install can save without ever picking a mode", async () => {
+  await withGateway({}, async ({ baseUrl }) => {
+    const fresh = await jsonFetch(`${baseUrl}/api/comfy-connection`);
+    assert.equal(fresh.data.connection.mode, "");
+
+    const saved = await jsonFetch(`${baseUrl}/api/comfy-connection`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: "http://127.0.0.1:8188", allowOverseas: true }),
+    });
+    assert.equal(saved.response.status, 200);
+    // 保存后 mode 仍然是空：用户没选过，就不该替他记下一个选过的值。
+    assert.equal(saved.data.connection.mode, "");
+    assert.equal(saved.data.connection.allowOverseas, true);
+  });
+});
+
+test("an explicitly empty mode is saved as empty, not rejected", async () => {
+  await withGateway({}, async ({ baseUrl }) => {
+    // 前端 Radio 一项都没选中时，表单可能把 mode 报成 ""（而不是不带这个字段）。
+    const saved = await jsonFetch(`${baseUrl}/api/comfy-connection`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "", url: "http://127.0.0.1:8188", allowOverseas: true }),
+    });
+    assert.equal(saved.response.status, 200);
+    assert.equal(saved.data.connection.mode, "");
+    assert.equal(saved.data.connection.allowOverseas, true);
+  });
+});
+
+// 收紧语义，不是放松校验：空值放行，但任何非空且不认识的值都必须是 400，
+// 而且要仍是同一个 code——前端与 CI 都靠这个 code 分辨「选错了」。
+for (const bogus of ["bogus", "SPAWN2", "cuda"]) {
+  test(`an unknown non-empty mode is still rejected: ${bogus}`, async () => {
+    await withGateway({}, async ({ baseUrl }) => {
+      const response = await fetch(`${baseUrl}/api/comfy-connection`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: bogus, url: "http://127.0.0.1:8188" }),
+      });
+      assert.equal(response.status, 400);
+      const data = await response.json();
+      assert.equal(data.error.code, "invalid_connection_mode");
+      assert.match(data.error.message, /remote.*adopt.*spawn/);
+    });
+  });
+}
+
+test("changing only allowOverseas keeps a blank mode blank and takes effect", async () => {
+  // 这正是用户踩的路径：只想打开国外源开关，mode 一个字都没动。
+  await withGateway({}, async ({ baseUrl, tempDir }) => {
+    const saved = await jsonFetch(`${baseUrl}/api/comfy-connection`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ allowOverseas: true }),
+    });
+    assert.equal(saved.response.status, 200);
+    assert.equal(saved.data.connection.mode, "");
+    assert.equal(saved.data.connection.allowOverseas, true);
+
+    // 落盘：下次启动读回来的还是「没选过模式 + 国外源已开」。
+    const raw = JSON.parse(await fsp.readFile(path.join(tempDir, "data", "comfy-connection.json"), "utf8"));
+    assert.equal(raw.mode, "");
+    assert.equal(raw.allowOverseas, true);
+  });
+});
+
 test("switching to remote revokes resource access immediately", async () => {
   await withGateway({ connection: { comfyConnectionMode: "adopt" }, launcher: { ownedProcess: false } }, async ({ baseUrl }) => {
     const allowed = await jsonFetch(`${baseUrl}/api/comfy-connection`);
