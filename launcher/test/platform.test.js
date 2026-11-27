@@ -183,11 +183,22 @@ test("a grandchild that ignores SIGTERM is still killed after the grace period",
 
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "killtree-hang-"));
   const pidFile = path.join(dir, "gc.pid");
+  const readyFile = path.join(dir, "gc.ready");
   // 孙进程忽略 SIGTERM，只有 SIGKILL 能带走它。
+  //
+  // readyFile 是必须的：SIGTERM 的默认动作是终止进程，而「忽略 SIGTERM」要靠
+  // 进程自己装上 handler。如果在 handler 装好之前就把信号打过去，孙进程会按默认
+  // 动作死掉 —— 于是 stillRunning() 立刻为 false、不会升级到 SIGKILL，
+  // 这条用例就随机红（基线分支上 20 次里能红 18 次）。孙进程装好 handler 后
+  // 才写 readyFile，测试等它出现再动手。
   const parentScript = `
     const { spawn } = require("node:child_process");
     const fs = require("node:fs");
-    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});setTimeout(()=>{},600000)"], { stdio: "ignore" });
+    const child = spawn(
+      process.execPath,
+      ["-e", "process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(" + JSON.stringify(${JSON.stringify(readyFile)}) + ", 'ready');setTimeout(()=>{},600000)"],
+      { stdio: "ignore" },
+    );
     fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
     setTimeout(() => {}, 600000);
   `;
@@ -214,6 +225,12 @@ test("a grandchild that ignores SIGTERM is still killed after the grace period",
       }
     }
     assert.ok(grandchildPid > 0);
+
+    // 等孙进程真的装好「忽略 SIGTERM」的 handler，否则测的是默认动作而不是升级。
+    for (let i = 0; i < 100; i += 1) {
+      if (await fsp.readFile(readyFile, "utf8").then(() => true, () => false)) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
 
     const result = await terminateTree(parent.pid, { groupLeader: true, graceMs: 1200, logger: () => {} });
     assert.equal(result.ok, true);
