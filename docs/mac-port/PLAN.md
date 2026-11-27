@@ -104,9 +104,13 @@
 
 - `.app`：`Contents/MacOS/` 内 shell 启动脚本 → 自带 arm64 Node → 起 launcher → `open` 默认浏览器；固定 3000 端口，被占则明确报错。
 - 端口严格性按平台给默认值（`strictCanvasPort`）：**Windows 保持 `false`**（即既有的 3000→3010 顺延，唯一回归基线不能动），mac 的 `.app` 显式 `true`。画布工程在绑定 origin 的 IndexedDB 里，换端口等于换库。实现见 `launcher/start.mjs` 的 `resolveStrictCanvasPort` 与 `launcher/platform/common.mjs` 的 `canvasPortConflictMessage`。
-- 打包脚本 `tools/build-mac-app.mjs`：`.app` 用系统 plutil/hdiutil/ditto，自带运行时优先取 `--node` / `ICW_NODE_BIN` / `--node-cache` 里已解压的官方 tarball，都没有才退回宿主 node 并标注「仅结构验证」（`--fetch-node` 才联网并校验 SHASUMS256）；打包时预解压 `gateway-deps.zip`，首次启动不往包里写字节。
-- 更新：`ditto`/`tar` 原子替换（沿用 `.update` / `.update-backup` 语义），helper 进程重新拉起；不签名不公证，首次右键打开，写进说明。
-- 清单：`update.json` schema 不动；新增 `update-mac.json`（版本号一致，指向 dmg 与 mac patch）。
+- 打包脚本 `tools/build-mac-app.mjs`：`.app` 用系统 plutil/hdiutil/ditto，自带运行时取 `--node` / `ICW_NODE_BIN` / `--node-cache` 里已解压的官方 tarball（`--fetch-node` 才联网并校验 SHASUMS256）；**一个都没有时直接失败**，不再静默退回宿主 node —— 那种包换台机器就打不开，只有结构验证时用 `--allow-host-node` 显式放行（产物带 `distributable: false`）。打包时预解压 `gateway-deps.zip`，首次启动不往包里写字节。
+- 更新（#10 已落地）：三段式，因为正在运行的代码就在被替换的目录里。
+  1. 网关只做安全的部分：`downloadPatch` → sha256 → `extractPatch` 到 `~/Library/Caches/<App>/update`，然后 detached 拉起 helper 并返回；此刻 `.app` 一个字节没变。
+  2. helper 等旧进程松开 `.app`（启动器收到 `POST /quit-for-update` 后整体退出）再用 `patch-archive` 的 `applyPatchFiles` 覆盖 payload（逐文件备份 → 覆盖 → 失败全量回滚），并把 `Info.plist` 的版本号改成新的。
+  3. 成功或回滚都用 `open -a` 重新拉起。
+  回滚语义只有一份实现（`patch-archive.js`），Windows 的 archive/git 更新与 mac 的原地更新共用它。`appRoot` 在 `.app` 里恰好是 `Contents/Resources/app`（payload 根），所以 `.app` 是它往上三层 —— 这条有专门用例（`macLayout`）。不签名不公证，首次右键打开，写进说明。
+- 清单（#10 已落地）：`update.json` schema 一个字段不动（Windows 唯一基线）；新增 `update-mac.json`（同版本号，`patch` + `dmg`，指向 `patches/mac/`）。清单选择收在 `config.js`：`.app` 里读 `update-mac.json`，源码树与 Windows 读 `update.json`，`UPDATE_MANIFEST_PATH` 仍可显式覆盖。发版用 `tools/build-patch.mjs --write-mac-manifest --dmg <file>` 填 sha256/体积，并自检 `update.json` 未被改动。
 - CI：`windows-latest` + `macos-latest`，跑 launcher 与网关的 `node --test`，并安装 bun 跑画布用例。
 - 发版 `v0.26.0`：一个 tag + Windows patch zip + mac dmg + 两份清单；CHANGELOG 覆盖 v0.25.3 之后的未发布 commit。
 

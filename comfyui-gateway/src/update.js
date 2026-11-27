@@ -1,11 +1,26 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+
+import { applyMacAppUpdate, macLayout } from "./update-mac.js";
+
+import {
+  applyPatchFiles,
+  downloadPatch,
+  extractPatch,
+  isProtectedPath,
+  listFiles,
+  PATCH_DELETE_LIST,
+  readPatchDeleteList,
+  resolvePayloadRoot,
+  sha256File,
+  updateError,
+  writeMarkerAtomic as writeUpdateMarkerAtomic,
+} from "./patch-archive.js";
+
+export { isProtectedPath, sha256File } from "./patch-archive.js";
 
 const execFileAsync = promisify(execFile);
 let applying = false;
@@ -17,10 +32,6 @@ function setUpdateProgress(patch) {
 
 export function getUpdateProgress() {
   return { ...updateProgress };
-}
-
-function updateError(message, code = "update_failed", status = 409) {
-  return Object.assign(new Error(message), { code, status });
 }
 
 function readText(file) {
@@ -36,24 +47,6 @@ function readJson(file) {
     return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
     return null;
-  }
-}
-
-async function writeUpdateMarkerAtomic(file, value) {
-  await fsp.mkdir(path.dirname(file), { recursive: true });
-  const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
-  let handle;
-  try {
-    handle = await fsp.open(temp, "wx");
-    await handle.writeFile(JSON.stringify(value, null, 2), "utf8");
-    await handle.sync();
-    await handle.close();
-    handle = null;
-    // 同目录先写后改名可避免半截 JSON；已存在的 marker 不覆盖，尤其要保留 pending 现场。
-    await fsp.rename(temp, file);
-  } finally {
-    await handle?.close().catch(() => {});
-    await fsp.rm(temp, { force: true }).catch(() => {});
   }
 }
 
@@ -80,27 +73,6 @@ function isGitRepo(config) {
   return fs.existsSync(path.join(config.appRoot, ".git"));
 }
 
-const PATCH_PROTECTED = [
-  ".git",
-  ".update",
-  ".update-backup",
-  "data",
-  "models",
-  "node",
-  "update.json",
-  "launcher/config.json",
-  "infinite-canvas/web/dist/config.js",
-  "launcher/launcher.log",
-  "comfyui-gateway/data",
-  "comfyui-gateway/node_modules",
-  "comfyui-gateway/resources/bundled",
-  "assistant/node_modules",
-  "assistant/workspace",
-  "assistant/data",
-];
-
-const PATCH_DELETE_LIST = "PATCH-DELETE.txt";
-
 // 启动器每次启动都会重写这个文件；它被 git 跟踪时会让所有 git 安装永远显示“未提交修改”。
 const RUNTIME_DIRTY_PATHS = ["infinite-canvas/web/dist/config.js"];
 
@@ -121,11 +93,6 @@ function parseGitStatusPaths(output) {
       return relative.replace(/\\/g, "/");
     })
     .filter(Boolean);
-}
-
-function isProtectedPath(relative) {
-  const normalized = String(relative || "").replace(/\\/g, "/").replace(/^\/+/, "");
-  return PATCH_PROTECTED.some((entry) => normalized === entry || normalized.startsWith(`${entry}/`));
 }
 
 const WORKFLOW_BASELINE_FILE = "comfyui-gateway/workflow-baseline.json";
@@ -173,107 +140,6 @@ export async function recoverWorkflowBackups(config) {
   await fsp.mkdir(backupRoot, { recursive: true });
   await fsp.writeFile(marker, JSON.stringify({ at: new Date().toISOString(), restored }, null, 2), "utf8");
   return { restored };
-}
-
-function sha256File(file) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash("sha256");
-    const stream = fs.createReadStream(file);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("error", reject);
-    stream.on("end", () => resolve(hash.digest("hex")));
-  });
-}
-
-async function downloadPatch(url, destination, expectedSize = 0, timeoutMs = 600000, onProgress = null) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("补丁下载超时")), timeoutMs);
-  try {
-    const response = await fetch(url, { signal: controller.signal, redirect: "follow" });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const length = Number(response.headers.get("content-length") || 0);
-    const limit = Math.max(Number(expectedSize) || 0, 512 * 1024 * 1024);
-    if (length && length > limit) throw new Error("补丁体积异常");
-    if (!response.body) throw new Error("补丁响应没有内容");
-    const total = length || Number(expectedSize) || 0;
-    let received = 0;
-    let lastAt = Date.now();
-    let lastBytes = 0;
-    const meter = new Transform({
-      transform(chunk, _encoding, callback) {
-        received += chunk.length;
-        if (received > limit) {
-          callback(new Error("补丁体积异常"));
-          return;
-        }
-        const now = Date.now();
-        if (now - lastAt >= 250) {
-          onProgress?.({ downloaded: received, total, speed: (received - lastBytes) / ((now - lastAt) / 1000) });
-          lastAt = now;
-          lastBytes = received;
-        }
-        callback(null, chunk);
-      },
-    });
-    await pipeline(Readable.fromWeb(response.body), meter, fs.createWriteStream(destination));
-    onProgress?.({ downloaded: received, total: total || received, speed: 0 });
-    return received;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function extractPatch(archive, destination) {
-  await fsp.rm(destination, { recursive: true, force: true });
-  await fsp.mkdir(destination, { recursive: true });
-  const errors = [];
-  const systemRoot = process.env.SystemRoot || "C:\\Windows";
-  const bsdtar = path.join(systemRoot, "System32", "tar.exe");
-  const tarCommand = process.platform === "win32" && fs.existsSync(bsdtar) ? bsdtar : "tar";
-  try {
-    await execFileAsync(tarCommand, ["-xf", path.basename(archive), "-C", destination], {
-      cwd: path.dirname(archive),
-      timeout: 120000,
-      windowsHide: true,
-    });
-    return;
-  } catch (error) {
-    errors.push(`tar: ${String(error?.stderr || error?.message || error).trim()}`);
-  }
-  try {
-    const powershell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
-    await execFileAsync(
-      powershell,
-      ["-NoProfile", "-Command", `Expand-Archive -LiteralPath ${quote(archive)} -DestinationPath ${quote(destination)} -Force`],
-      { timeout: 120000, windowsHide: true },
-    );
-  } catch (error) {
-    errors.push(`PowerShell: ${String(error?.stderr || error?.message || error).trim()}`);
-    throw new Error(`补丁解压失败：${errors.join("；")}`);
-  }
-}
-
-async function listFiles(root) {
-  const files = [];
-  const stack = [{ dir: root, rel: "" }];
-  while (stack.length) {
-    const current = stack.pop();
-    let entries = [];
-    try {
-      entries = await fsp.readdir(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
-      const full = path.join(current.dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) stack.push({ dir: full, rel });
-      else if (entry.isFile()) files.push({ rel, full });
-    }
-  }
-  return files;
 }
 
 function git(config, args, timeoutMs = config.updateFetchTimeoutMs) {
@@ -381,19 +247,6 @@ async function fetchManifestUrl(config) {
   throw new Error(`更新清单不可用（${errors.join("；")}）`);
 }
 
-async function readPatchDeleteList(root) {
-  try {
-    const text = await fsp.readFile(path.join(root, PATCH_DELETE_LIST), "utf8");
-    return text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line && !line.startsWith("#"))
-      .map((line) => line.replace(/\\/g, "/").replace(/^\/+/, ""));
-  } catch {
-    return [];
-  }
-}
-
 async function syncLocalManifest(config) {
   if (!config.updateManifestUrl) return;
   try {
@@ -430,16 +283,7 @@ async function applyArchivePatch(config, { patch, version, dryRun = false }) {
     setUpdateProgress({ phase: "extracting", percent: 90, speed: 0 });
     await extractPatch(archive, payload);
 
-    let payloadRoot = payload;
-    let files = await listFiles(payload);
-    if (!files.some((file) => file.rel === "VERSION" || file.rel === "comfyui-gateway")) {
-      const entries = await fsp.readdir(payload, { withFileTypes: true }).catch(() => []);
-      const dirs = entries.filter((entry) => entry.isDirectory());
-      if (dirs.length === 1) {
-        payloadRoot = path.join(payload, dirs[0].name);
-        files = await listFiles(payloadRoot);
-      }
-    }
+    const { payloadRoot, files } = await resolvePayloadRoot(payload);
     const deleteList = await readPatchDeleteList(payloadRoot);
     const deleteSet = new Set(deleteList.map((rel) => rel.toLowerCase()));
     const candidates = files.filter(
@@ -475,54 +319,21 @@ async function applyArchivePatch(config, { patch, version, dryRun = false }) {
 
     setUpdateProgress({ phase: "applying", percent: 95, speed: 0 });
 
-    const written = [];
-    const backups = [];
-    const preserved = [];
+    // 官方基线和本地不一致 = 用户改过模型路径/TRT/编码；保留本地，更新后仍可用。
+    const decide = async (relative, { target }) => {
+      if (!workflowBaseline || !isWorkflowJson(relative) || !fs.existsSync(target)) return "write";
+      const localHash = await sha256File(target);
+      const known = Array.isArray(workflowBaseline.previous?.[relative]) ? workflowBaseline.previous[relative] : [];
+      return known.includes(localHash) ? "write" : "preserve";
+    };
+    let applied;
     try {
-      for (const relative of deleteList) {
-        if (isProtectedPath(relative)) continue;
-        const target = path.resolve(config.appRoot, relative);
-        if (!target.startsWith(`${path.resolve(config.appRoot)}${path.sep}`)) throw updateError(`补丁路径非法：${relative}`, "patch_path_invalid");
-        if (!fs.existsSync(target)) continue;
-        const backup = path.join(backupDir, relative);
-        await fsp.mkdir(path.dirname(backup), { recursive: true });
-        await fsp.copyFile(target, backup);
-        backups.push({ target, backup });
-        await fsp.rm(target, { force: true });
-      }
-      for (const file of candidates) {
-        const target = path.resolve(config.appRoot, file.rel);
-        if (!target.startsWith(`${path.resolve(config.appRoot)}${path.sep}`)) throw updateError(`补丁路径非法：${file.rel}`, "patch_path_invalid");
-        const backup = path.join(backupDir, file.rel);
-        if (fs.existsSync(target)) {
-          await fsp.mkdir(path.dirname(backup), { recursive: true });
-          await fsp.copyFile(target, backup);
-          backups.push({ target, backup });
-        }
-        // 官方基线和本地不一致 = 用户改过模型路径/TRT/编码；保留本地，更新后仍可用。
-        if (workflowBaseline && isWorkflowJson(file.rel) && fs.existsSync(target)) {
-          const localHash = await sha256File(target);
-          const known = Array.isArray(workflowBaseline.previous?.[file.rel]) ? workflowBaseline.previous[file.rel] : [];
-          if (!known.includes(localHash)) {
-            preserved.push(file.rel);
-            continue;
-          }
-        }
-        await fsp.mkdir(path.dirname(target), { recursive: true });
-        await fsp.copyFile(file.full, target);
-        written.push(target);
-      }
+      applied = await applyPatchFiles({ appRoot: config.appRoot, backupDir, payloadRoot, files: candidates, deleteList, decide });
     } catch (error) {
-      for (const target of written.reverse()) {
-        await fsp.rm(target, { force: true }).catch(() => {});
-      }
-      for (const item of backups.reverse()) {
-        await fsp.mkdir(path.dirname(item.target), { recursive: true }).catch(() => {});
-        await fsp.copyFile(item.backup, item.target).catch(() => {});
-      }
       await fsp.rm(pendingFile, { force: true }).catch(() => {});
-      throw updateError(`补丁应用失败，已回滚：${error.message}`, "patch_apply_failed");
+      throw error;
     }
+    const { preserved } = applied;
     let launcherChanged = false;
     for (const relative of launcherFiles) {
       const target = path.resolve(config.appRoot, relative);
@@ -639,6 +450,10 @@ export async function restoreInterruptedUpdate(config) {
 
 export async function checkForUpdate(config, { fetchRemote = false } = {}) {
   const currentVersion = readCurrentVersion(config);
+  // mac 的 .app：产物里没有 .git，走的仍然是 archive 路径，但「怎么落地」不一样
+  // （原地换 payload + 自动重新拉起），所以对外明确报一个 installMode。
+  const layout = macLayout({ appRoot: config.appRoot, platform: config.platform || process.platform });
+  const macBundle = config.macAppBundle === true || layout.inBundle;
   const installType = isGitRepo(config) ? "git" : "archive";
   const warnings = [];
   let manifest = readLocalManifest(config);
@@ -729,6 +544,9 @@ export async function checkForUpdate(config, { fetchRemote = false } = {}) {
     forceAvailable,
     patch,
     patchAvailable,
+    // 界面据此决定文案：app-bundle 是原地更新（不用重下整包），source 是源码树。
+    installMode: config.macAppBundle === false ? "source" : macBundle ? "app-bundle" : "source",
+    manifestPath: config.updateManifestPath,
     notes: String(manifest?.notes || ""),
     publishedAt: String(manifest?.publishedAt || ""),
     repository: String(manifest?.repository || ""),
@@ -736,6 +554,29 @@ export async function checkForUpdate(config, { fetchRemote = false } = {}) {
     remote: { name: config.updateRemote, branch, fetched: fetchRemote },
     warnings,
   };
+}
+
+/**
+ * 请启动器整体退出（不是只重启网关）。
+ *
+ * mac 的原地更新必须让 .app 里的 node 进程全部消失才能换文件；只重启网关的话，
+ * 旧启动器仍在跑，helper 会撞上「文件被占用」，而用户看到的是「更新成功但还是旧版」。
+ */
+async function requestLauncherQuit(config, { timeoutMs = 5000 } = {}) {
+  if (!config.macAppBundle) return false;
+  if (!config.launcherControlUrl) return false;
+  try {
+    const response = await fetch(`${config.launcherControlUrl}/quit-for-update`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok;
+  } catch {
+    // 启动器不在也没关系：helper 会等一阵再动手，实在不行还能靠用户手动重开。
+    return false;
+  }
 }
 
 function scheduleGatewayRestart(config) {
@@ -759,6 +600,42 @@ export async function applyUpdate(config, { dryRun = false, force = false } = {}
   try {
     const check = await checkForUpdate(config, { fetchRemote: true });
     if (!check.updateAvailable) throw updateError("已是最新版本", "up_to_date");
+    if (check.installType !== "git" && check.installMode === "app-bundle") {
+      if (!check.patch) throw updateError(check.applyReason || "此版本没有代码补丁，请下载完整包", "not_git_install");
+      // mac 的 .app：只能「暂存 + 交接」。覆盖发生在网关退出之后（见 update-mac.js），
+      // 因为要替换的代码此刻正在这个进程里跑。
+      if (dryRun) {
+        return { ok: true, dryRun: true, installMode: "app-bundle", currentVersion: check.currentVersion, latestVersion: check.latestVersion };
+      }
+      setUpdateProgress({ phase: "downloading", percent: 0, message: "" });
+      const staged = await applyMacAppUpdate(
+        config,
+        { patch: check.patch, version: check.latestVersion },
+        { spawnDetached: config.macUpdateSpawn, logger: (message) => setUpdateProgress({ message }) },
+      );
+      // 让启动器整个退出：.app 里的 node 正在跑这个网关，不退出就没法安全替换。
+      // 覆盖与重新拉起由已 detached 的 helper 完成，是它一直在等这一刻。
+      const quitRequested = await requestLauncherQuit(config);
+      setUpdateProgress({ phase: "done", percent: 100, message: "更新已就绪，正在重启" });
+      return {
+        ok: true,
+        dryRun: false,
+        installMode: "app-bundle",
+        staged: true,
+        currentVersion: check.currentVersion,
+        latestVersion: check.latestVersion,
+        version: staged.version,
+        jobFile: staged.jobFile,
+        bundlePath: staged.bundlePath,
+        changedFiles: staged.fileCount,
+        restartRequired: true,
+        // 不走「刷新网关」那条：整个 .app 会退出再起来，页面刷新会打在已关闭的端口上。
+        restarting: false,
+        autoRelaunch: true,
+        quitRequested,
+        message: "更新已就绪，工作台会自动退出并重新打开新版（无需手动操作）",
+      };
+    }
     if (check.installType !== "git") {
       if (!check.patch) throw updateError(check.applyReason || "此版本没有代码补丁，请下载完整包", "not_git_install");
       const result = await applyArchivePatch(config, { patch: check.patch, version: check.latestVersion, dryRun });

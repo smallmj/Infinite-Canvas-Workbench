@@ -12,6 +12,9 @@ export type UpdateCheckResult = {
     canApply?: boolean;
     applyReason?: string;
     installType?: "git" | "archive";
+    /** app-bundle = mac 的 .app 原地更新（自动重新拉起）；source = 源码树 */
+    installMode?: "app-bundle" | "source";
+    manifestPath?: string;
     source?: string;
     dirty?: boolean;
     notes?: string;
@@ -36,6 +39,8 @@ export type ApplyUpdateResult = {
     installRequired?: boolean;
     restartRequired?: boolean;
     restarting?: boolean;
+    staged?: boolean;
+    autoRelaunch?: boolean;
     summary?: string;
     message?: string;
     commands?: string[];

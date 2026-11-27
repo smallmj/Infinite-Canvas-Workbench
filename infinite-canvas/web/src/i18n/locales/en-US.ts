@@ -502,6 +502,8 @@ export default {
         applying: "Updating...",
         applyConfirmTitle: "Apply update",
         applyConfirmContent: "This runs git pull --ff-only for the application files. It does not touch launcher/config.json, gateway task data, or ComfyUI. Restart start-local.bat afterwards.",
+        applyConfirmContentMac: "This updates the app in place: only the program files inside the .app are replaced, no full re-download. The workbench will quit and reopen automatically. Your projects, settings and ComfyUI resources are untouched.",
+        applySuccessMac: "Update complete. The workbench is reopening…",
         applySuccess: "Update applied. Please restart start-local.bat.",
         applyFailed: "Update failed",
         installRequired: "Dependencies changed. Run npm install in comfyui-gateway before restarting.",

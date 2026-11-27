@@ -119,16 +119,35 @@ test("host binding helpers keep loopback defaults and accept LAN hosts", () => {
   assert.equal(browseHostFor("192.168.1.10"), "192.168.1.10");
 });
 
+// 非 strict（Windows 基线）的承诺是 PLAN §9 写的那条：3000 被占就往后顺延，
+// **最多 10 个**（3000→3010），绝不复用被占的那个。
+//
+// 原来硬断言 occupied + 1。这条断言在并行跑测试时不成立：blocker 用 listen(0)
+// 拿临时端口，别的测试文件的进程可以在我们 probe 之后、listen 之前刚好占住
+// occupied + 1 —— 回退落到 +2，用例随机变红。本机 30 次里红 1 次。
+//
+// 断言改成真契约：落在 occupied+1..occupied+10 之内、不是被占的那个、并且
+// **确实**在监听（用 address() 反查，而不是相信返回值）。
 test("canvas server falls back to a free port when 3000 is occupied", async () => {
   const http = await import("node:http");
   const blocker = http.createServer((_req, res) => res.end("occupied"));
   await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
   const occupied = blocker.address().port;
+  // 占用到顶了就没有 +1..+10 可顺延，这个端口不适合做用例，换一个。
+  if (occupied >= 65525) {
+    blocker.close();
+    return;
+  }
   try {
     const result = await listenCanvasServer({ canvasDist: os.tmpdir(), gatewayUrl: "http://127.0.0.1:8190", gatewayPort: 8190 }, occupied);
     try {
-      assert.notEqual(result.port, occupied);
-      assert.equal(result.port, occupied + 1);
+      assert.notEqual(result.port, occupied, "绝不能复用被占用的端口");
+      assert.ok(
+        result.port > occupied && result.port <= occupied + 10,
+        `回退应落在 ${occupied + 1}..${occupied + 10} 之内（PLAN §9 的 10 个顺延位），实际 ${result.port}`,
+      );
+      // 返回值必须和真正监听的一致：这是「回退到空闲端口」的全部意义。
+      assert.equal(result.server.address().port, result.port, "返回值与实际监听端口不一致");
     } finally {
       result.server.close();
     }

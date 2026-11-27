@@ -2,6 +2,12 @@
 
 ## Unreleased
 
++ [新增] **mac 端原地更新**：`.app` 里点更新，只替换包内的程序文件（payload），替换完自动重新拉起，不用重下整个包。正在运行的代码就在被替换的目录里，所以分三段：网关只做「下载 → sha256 校验 → 解压到 `~/Library/Caches/<App>/update`」然后返回（此刻包一个字节都没变）；一个 detached helper 等旧进程松开 `.app` 后再逐文件备份覆盖；无论成功还是回滚都用 `open -a` 重新拉起。同一个 `update-mac.json` 与 Windows 的 `update.json` 版本号一致，但各管各的下载地址；Windows 清单的字段一个都没改。
++ [新增] `update-mac.json`：mac 自己的更新清单（`version / publishedAt / notes / repository / mirrors / patch / dmg`）。补丁与 dmg 共用 `--patch-base` 一个目录；发版时用 `tools/build-patch.mjs --write-mac-manifest --dmg <file>` 一次填好 sha256 与体积，并自检 `update.json` 没被动过——避免人手抄哈希抄错，也避免顺手改到 Windows 基线。
++ [修复] mac 更新失败时的回滚覆盖到 Info.plist：以前只回滚程序文件，包内 `CFBundleShortVersionString` 还留着新版本号，Finder 里看到「已更新」但跑起来是旧版。现在版本号与文件一起回滚，并且**回滚后照样重新拉起**——用户不该停在打不开的状态。
++ [调整] 发布构建必须自带 Node 运行时：`tools/build-mac-app.mjs` 不再在缺运行时时静默产出「仅结构验证」的包，而是直接失败并给出四条修法（`--node-version` / `--node` / `--fetch-node` / `--allow-host-node`）。上一张工单踩过这个坑：不带 `--node-version` 时 cache 目录名按宿主版本推，于是退回宿主 node，打出一个能双击但换台机器就起不来的包，而输出里那行警告在发版时没人盯着。`--allow-host-node` 作为显式逃生开关保留结构验证能力，产物标记 `distributable: false`。
++ [修复] mac 上补丁解压失败时的报错不再带 Windows 路径：解不开时会拼 `C:\Windows\...\powershell.exe` 去尝试，mac 上必然 ENOENT，那句 `spawn C:\Windows/... ENOENT` 会把真正的原因（包没下完 / 不是 zip）埋掉，还让用户以为自己装错了包。现在兜底只在 Windows 上尝试，其它平台直说「解不开，重试一次」。
++ [修复] 启动器新增 `POST /quit-for-update`：更新要在旧进程全部退出后才能替换 `.app` 里的文件，所以必须整个退出而不是只重启网关。走和其它控制接口同一条回环来源校验，并且**不**停止接管的 ComfyUI（更新完会自动重新拉起，用户开着的窗口不该被顺手关掉）。
 + [新增] mac 安装包：`tools/build-mac-app.mjs` 产出可直接双击的 `.app` 与 `.dmg`（零第三方依赖，只用系统 plutil / hdiutil / ditto）。启动脚本起 `launcher/start.mjs` 后由启动器开默认浏览器；自带 arm64 Node 运行时（`--node` / `ICW_NODE_BIN` / `--node-cache` 里已解压的官方 tarball，都没有才退回宿主 node 并标注「仅结构验证」；`--fetch-node` 才联网并校验 SHASUMS256）。打包时预解压网关依赖，首次启动不往包里写任何字节。不做签名与公证，首次需右键 → 打开，随包附 `INSTALL-mac.md`。
 + [修复] 画布端口被占时**不再静默换端口**（仅限 `strictCanvasPort` 生效的平台）：查清占用者 PID 与进程名后报错退出，错误信息写全「谁占着 / 怎么收拾 / 想换该怎么改」。画布工程存在绑定 origin 的 IndexedDB 里，换端口等于换库，用户会以为「我的工程不见了」。Windows 默认仍为 `false`（保持既有 3000→3010 顺延，行为一行未改），mac 的 `.app` 显式 `true`；开关优先级 `CANVAS_PORT_STRICT` > 配置项 `strictCanvasPort` > 平台默认。
 + [修复] strict 下不再把陌生程序当成「画布已在运行」：端口上随便一个本地开发服务器都会对 `/` 回 200，旧逻辑据此直接接管，用户打开的是别人的页面。现在读 `/config.js` 里的 `__RUNTIME_CONFIG__` 认自己的画布，认不出就当端口被占处理。
