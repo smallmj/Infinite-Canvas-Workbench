@@ -152,6 +152,8 @@ export function loadConfig(overrides = {}) {
             "https://raw.githubusercontent.com/smallmj/Infinite-Canvas-Workbench/main/comfyui-gateway/resources/index.json",
     ).trim(),
     resourcesFetchTimeoutMs: num(overrides.resourcesFetchTimeoutMs ?? process.env.RESOURCES_FETCH_TIMEOUT_MS, 8000),
+    // 安装任务落盘的位置（PLAN §6.5）。默认在 data/ 里；只有测试与特殊部署才覆盖它。
+    resourceJobsPath: String(overrides.resourceJobsPath ?? process.env.RESOURCE_JOBS_PATH ?? "").trim() || undefined,
     resourceConcurrency: num(overrides.resourceConcurrency ?? process.env.RESOURCE_CONCURRENCY, 2),
     allowRemote,
     gatewayToken,

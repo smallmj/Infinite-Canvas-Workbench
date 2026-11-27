@@ -640,6 +640,9 @@ export function createResourceManager({
     const indexPath = config.resourcesIndexPath || path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
     const lockPath = path.join(config.dataDir, "resource-lock.json");
+    // 任务落盘（PLAN §6.5）。网关重启后靠这份文件把没装完的任务接着跑完，
+    // 只靠内存的话「下载中断后能续」这件事要等用户再点一次安装才成立。
+    const jobsPath = config.resourceJobsPath || path.join(config.dataDir, "resource-jobs.json");
     const jobs = new Map();
     const inventoryCache = new Map();
     let index = null;
@@ -2111,6 +2114,160 @@ export function createResourceManager({
             if (!oldest) break;
             jobs.delete(oldest);
         }
+        persistJobs();
+    }
+
+    // ---- 任务落盘 ----------------------------------------------------------
+    //
+    // 存什么：恢复一个任务**只需要**五件事——它要装哪些资源、每项到了哪一步、
+    // 已经下了多少字节、什么时候建的、最后是什么状态。所以磁盘上就存这些，
+    // 不存 controllers / AbortController 这类只属于当前进程的东西。
+    //
+    // 不存什么：`job` 对象本身（含 Map 与 signal）不能序列化，一旦整份写盘就会
+    // 在重启后读出半截结构，反而更难排查。这里做的是显式的白名单投影。
+
+    function persistedJob(job) {
+        return {
+            id: job.id,
+            status: job.status,
+            message: job.message || "",
+            error: job.error || "",
+            createdAt: job.createdAt,
+            updatedAt: job.updatedAt,
+            // 恢复时要按同一组 id 重新选一次资源：索引可能在重启期间换过版本，
+            // 重放字符串 id 让 selectResources 做它本来就在做的依赖闭包与退休过滤。
+            ids: Array.isArray(job.request?.ids) ? job.request.ids : job.items.map((item) => item.id),
+            packs: Array.isArray(job.request?.packs) ? job.request.packs : [],
+            items: (job.items || []).map((item) => ({
+                id: item.id,
+                label: item.label || item.id,
+                type: item.type || "model",
+                status: item.status,
+                bytes: Number(item.bytes) || 0,
+                size: Number(item.size) || 0,
+                source: item.source || null,
+                error: item.error || "",
+                hint: item.hint || "",
+                path: item.path || "",
+                skipped: Boolean(item.skipped),
+                restartRequired: Boolean(item.restartRequired),
+                importChecked: Boolean(item.importChecked),
+                platformGap: item.platformGap || undefined,
+            })),
+            platformGaps: job.platformGaps || [],
+        };
+    }
+
+    // 直接排进 writeJsonAtomic 的串行队列，不用定时器合并。
+    //
+    // 这里刻意不延迟：延迟写会在「任务刚好结束、用户刚好关掉网关」时留下一个
+    // 待触发的定时器，而它随后会用 mkdir 把已经删掉的目录重新变出来
+    // （测试清理与真实的目录迁移都会撞上这个形状）。进度更新本身已经被
+    // 下载侧的 250ms 节流过，直接排队的写频率是可接受的。
+    // 同步写。
+    //
+    // 这里用同步写不是偷懒：任务落盘的全部价值在于「进程被杀掉的那一刻，磁盘上
+    // 的记录是对的」。异步写会让「中断」与「落盘」之间出现一个窗口，窗口里被杀
+    // 就等于什么都没存；而这份 JSON 只有几 KB、写入频率被下载侧的 250ms 节流，
+    // 同步写一次是微秒级的事。代价明确且远小于「记录丢了」。
+    function persistJobs() {
+        const dir = path.dirname(jobsPath);
+        // dataDir 归 config 所有（网关启动时就建好了），这里不替它造目录：
+        // 一旦允许 mkdir，一个收尾中的写入就会把「刚被清理掉的目录」重新变出来。
+        if (!fs.existsSync(dir)) return;
+        const payload = { version: 1, updatedAt: nowIso(), jobs: [...jobs.values()].map((job) => persistedJob(job)) };
+        const temp = `${jobsPath}.${process.pid}.tmp`;
+        try {
+            fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+            fs.renameSync(temp, jobsPath);
+        } catch (error) {
+            try {
+                fs.rmSync(temp, { force: true });
+            } catch {
+                /* 临时文件清不掉不影响主流程 */
+            }
+            logger?.warn?.(`任务落盘失败：${error.message}`);
+        }
+    }
+
+    function loadPersistedJobs() {
+        const data = readJson(jobsPath);
+        if (!data || data.version !== 1 || !Array.isArray(data.jobs)) return [];
+        return data.jobs.filter((entry) => entry && typeof entry.id === "string" && Array.isArray(entry.items));
+    }
+
+    // 启动时把上次没跑完的任务接着跑。
+    //
+    // 三类记录分别处理：
+    //   - 终态（done/error/canceled）：只恢复成可读的记录，不再执行；
+    //   - running：重建 job 并对仍是 queued 的项重新排队，从 .part 续下；
+    //   - 引用的资源已不在索引里：直接判 error 并写明原因——不能让它永远 running，
+    //     那既会让界面一直转圈，也会一直占着单飞锁。
+    async function resumePersistedJobs() {
+        const stored = loadPersistedJobs();
+        if (!stored.length) return;
+        for (const entry of stored) {
+            if (jobs.has(entry.id)) continue;
+            const job = {
+                id: entry.id,
+                status: entry.status,
+                message: entry.message || "",
+                createdAt: entry.createdAt || nowIso(),
+                updatedAt: entry.updatedAt || nowIso(),
+                error: entry.error || "",
+                request: { ids: entry.ids || [], packs: entry.packs || [] },
+                items: (entry.items || []).map((item) => ({ ...item })),
+                platformGaps: entry.platformGaps || [],
+                controllers: new Map(),
+            };
+            jobs.set(job.id, job);
+            if (job.status !== "running") continue;
+            const unfinished = job.items.filter((item) => item.status !== "done" && item.status !== "skipped");
+            if (!unfinished.length) {
+                job.status = "done";
+                job.message = "资源已就绪";
+                continue;
+            }
+            // 已经装好的项不再重下；剩下的回到队列，落点重算（索引可能变过）。
+            const runnable = [];
+            const unknown = [];
+            for (const item of unfinished) {
+                const resource = resourceById(item.id);
+                if (!resource) {
+                    unknown.push(item);
+                    continue;
+                }
+                item.status = "queued";
+                item.error = "";
+                runnable.push(item);
+            }
+            for (const item of unknown) {
+                item.status = "error";
+                item.error = "这个资源已经不在当前资源索引里，无法续传；请重新扫描后再次安装。";
+            }
+            if (!runnable.length) {
+                job.status = "error";
+                job.message = "上次的安装无法续传：索引已变化";
+                job.error = "所有未完成的资源都不在当前索引里";
+                continue;
+            }
+            job.status = "running";
+            job.message = `继续上次未完成的安装（${runnable.length} 项）`;
+            logger?.info?.(`恢复未完成的资源安装 ${job.id}：${runnable.length} 项`);
+            // 真实重启后的第一件事就是续下：不占用 activeJob 的互斥语义之外的路径，
+            // 但也绝不能让两个恢复任务并行。
+            if (activeJob) continue;
+            activeJob = job;
+            void runJob(job)
+                .catch((error) => {
+                    job.status = "error";
+                    job.error = truncate(error.message || String(error), 500);
+                    updateJob(job);
+                })
+                .finally(() => {
+                    if (activeJob === job) activeJob = null;
+                });
+        }
     }
 
     function resourceById(id) {
@@ -3488,6 +3645,9 @@ export function createResourceManager({
         const job = {
             id: `res_${crypto.randomBytes(6).toString("hex")}`,
             status: "running",
+            // 原始请求要留下：重启后按同一组 id 重新选资源（索引可能换过版本），
+            // 比重放一份旧的依赖快照更准。
+            request: { ids: [...ids].map(String), packs: [...packs].map(String) },
             message: missing.length ? "安装中" : "资源已齐全",
             createdAt: nowIso(),
             updatedAt: nowIso(),
@@ -3578,7 +3738,7 @@ export function createResourceManager({
         }
     }
 
-    async function init() {
+    async function init({ resume = true } = {}) {
         if (!hardwareOverride) hardware = await probeHardware();
         await loadLock();
         await loadIndex();
@@ -3586,6 +3746,14 @@ export function createResourceManager({
             await pruneMainModels();
         } catch (error) {
             logger?.warn?.(`主模型覆盖范围校正失败：${error.message}`);
+        }
+        // 续跑必须在索引加载之后：恢复时要按 id 重新解析资源。
+        if (resume) {
+            try {
+                await resumePersistedJobs();
+            } catch (error) {
+                logger?.warn?.(`恢复未完成的资源安装失败：${error.message}`);
+            }
         }
         return status();
     }
