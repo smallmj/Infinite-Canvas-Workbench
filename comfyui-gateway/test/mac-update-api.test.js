@@ -13,6 +13,11 @@ import { createGatewayApp } from "../src/server.js";
 
 process.env.DISABLE_NODE_BOOTSTRAP = "1";
 
+// 路径一律从本文件推，不从 process.cwd() 推：从 comfyui-gateway/ 跑和从仓库根跑
+// 必须得到同一组 fixture 与同一个「源码树」，否则换个人在别的目录跑就红一片。
+const root = path.resolve(import.meta.dirname, ".."); // comfyui-gateway/
+const repoRoot = path.resolve(root, ".."); // 仓库根 = 网关的 appRoot
+
 // 主 seam：网关的 HTTP 契约。这里断言的是「mac 的 .app 里点更新会发生什么」——
 // 不是内部函数怎么调，而是网关对外说了什么、以及 bundle 里最后留下了什么。
 
@@ -91,7 +96,7 @@ async function withAppBundle({ version = "v0.25.3", manifestVersion = "v0.26.0",
     const workflows = path.join(tempDir, "workflows");
     await fsp.mkdir(workflows, { recursive: true });
     for (const file of ["mock-image.json", "mock-image-edit.json", "mock-video.json", "registry.json"]) {
-        await fsp.copyFile(path.join(process.cwd(), "test", "fixtures", file), path.join(workflows, file));
+        await fsp.copyFile(path.join(root, "test", "fixtures", file), path.join(workflows, file));
     }
     const bundle = makeBundle(tempDir, { version });
     const patch = makePatch(tempDir, { VERSION: `${manifestVersion}\n`, "comfyui-gateway/src/server.js": "// new\n" });
@@ -218,18 +223,23 @@ test("a bad sha on the mac manifest is refused with a code the UI can branch on"
 });
 
 test("a source checkout still uses the Windows manifest and the old apply path", async () => {
+    // appRoot 在这里**不能**换成临时目录：这条用例的意图就是「网关跑在源码树里」。
+    // 网关对 appRoot 的默认值就是 path.resolve(rootDir, "..")（见 src/config.js），
+    // 即 comfyui-gateway/ 的上一级 = 仓库根；`.git` / `VERSION` / `update.json` 都在那儿。
+    // 换成 mkdtemp 会造出一个既没有 .git 也没有 update.json 的空树，installType 从 git
+    // 掉到 archive，这条用例就不再测它名字里说的那条路径了。所以取模块相对的仓库根。
     const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-mac-api-dev-"));
     const workflows = path.join(tempDir, "workflows");
     await fsp.mkdir(workflows, { recursive: true });
     for (const file of ["mock-image.json", "mock-image-edit.json", "mock-video.json", "registry.json"]) {
-        await fsp.copyFile(path.join(process.cwd(), "test", "fixtures", file), path.join(workflows, file));
+        await fsp.copyFile(path.join(root, "test", "fixtures", file), path.join(workflows, file));
     }
     const mock = createMockComfyServer({ port: 0, delayMs: 10, quiet: true });
     await mock.start();
     let server;
     try {
         const created = await createGatewayApp({
-            appRoot: process.cwd(),
+            appRoot: repoRoot,
             platform: "darwin",
             comfyUrl: mock.url,
             comfyDir: tempDir,
@@ -248,7 +258,12 @@ test("a source checkout still uses the Windows manifest and the old apply path",
         await new Promise((resolve) => server.once("listening", resolve));
         const check = await getJson(`http://127.0.0.1:${server.address().port}/api/update/check`);
         assert.equal(check.body.installMode, "source");
+        // 断言 installType：源码树是 git 安装，这条用例才真的走在「老 apply 路径」上。
+        // （原来用 process.cwd() 时，从 comfyui-gateway/ 跑会落到 archive —— 用例名不副实。）
+        assert.equal(check.body.installType, "git");
+        // 源码树读 Windows 清单：路径就在仓库根，而不是 .app payload 里的 update-mac.json。
         assert.equal(path.basename(check.body.manifestPath), "update.json");
+        assert.equal(path.resolve(check.body.manifestPath), path.resolve(path.join(repoRoot, "update.json")));
     } finally {
         if (server) await new Promise((resolve) => server.close(resolve));
         await mock.stop();
