@@ -54,13 +54,19 @@ export function createConnectionStore({ dataDir, defaults = {}, logger } = {}) {
     }
 
     async function set(patch = {}) {
-        const next = normalizeConnection({ ...current, ...patch }, current);
-        if (!CONNECTION_MODES.includes(next.mode)) {
+        // 校验看的是「用户这次显式给了什么」，不是 normalizeConnection 归一化之后的结果：
+        // 归一化会把不认识的模式一起抹成空串，抹完就分不出「没选」和「选错了」。
+        const requested =
+            patch.mode === undefined ? current.mode : String(patch.mode ?? "").trim().toLowerCase();
+        // 空模式是既有语义：从没选过模式，推断交给 resolveCapabilities（#4 定稿）。
+        // 只有非空且不认识的值才是非法——放宽空值不能顺带放过这些。
+        if (requested && !CONNECTION_MODES.includes(requested)) {
             const error = new Error(`连接模式必须是 ${CONNECTION_MODES.join(" / ")} 之一`);
             error.status = 400;
             error.code = "invalid_connection_mode";
             throw error;
         }
+        const next = normalizeConnection({ ...current, ...patch, mode: requested }, current);
         current = next;
         await persist();
         return { ...current };
