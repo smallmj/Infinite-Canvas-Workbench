@@ -1,10 +1,27 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { macLayout } from "./update-mac.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const rootDir = path.resolve(__dirname, "..");
-const appRoot = path.resolve(rootDir, "..");
+const defaultAppRoot = path.resolve(rootDir, "..");
+
+// .app 的名字（"Infinite Canvas Workbench.app"）就是 Application Support 与 Caches 下的目录名，
+// 与 tools/build-mac-app.mjs 的 APP_NAME 同一个常量。打包时会把真实名字写进 plist，
+// 读不到就退回默认值（源码树里不会用到这条路径）。
+function appName(root = defaultAppRoot) {
+  try {
+    const text = fs.readFileSync(path.join(root, "Contents", "Info.plist"), "utf8");
+    const match = text.match(/<key>\s*CFBundleName\s*<\/key>\s*<string>([^<]*)<\/string>/i);
+    if (match && match[1].trim()) return match[1].trim();
+  } catch {
+    /* 不是 .app 或没有 plist：用默认名 */
+  }
+  return "Infinite Canvas Workbench";
+}
 
 function readVersion(root) {
   try {
@@ -33,6 +50,11 @@ function list(value, fallback) {
 }
 
 export function loadConfig(overrides = {}) {
+  // appRoot 与 platform 可覆盖，只为可测：默认值就是「网关目录的上一级」与当前平台。
+  // 在 .app 里，上一级恰好是 Contents/Resources/app —— 即 payload 根。
+  const appRoot = path.resolve(overrides.appRoot ?? process.env.ICW_APP_ROOT ?? defaultAppRoot);
+  const platform = String(overrides.platform ?? process.platform);
+  const layout = macLayout({ appRoot, platform });
   const port = num(overrides.port ?? process.env.PORT, 8190);
   const host = overrides.host ?? process.env.HOST ?? "127.0.0.1";
   const allowRemote = overrides.allowRemote === undefined
@@ -95,7 +117,21 @@ export function loadConfig(overrides = {}) {
     maxWorkflowBytes: num(overrides.maxWorkflowBytes ?? process.env.MAX_WORKFLOW_BYTES, 5 * 1024 * 1024),
     maxImageCount: num(overrides.maxImageCount ?? process.env.MAX_IMAGE_COUNT, 15),
     updateEnabled: overrides.updateEnabled ?? process.env.UPDATE_ENABLED !== "0",
-    updateManifestPath: path.resolve(overrides.updateManifestPath ?? process.env.UPDATE_MANIFEST_PATH ?? path.join(appRoot, "update.json")),
+    // 平台清单：mac 的 .app 读 update-mac.json（同版本号，指向 mac 的 patch/dmg），
+    // Windows 与源码树照旧读 update.json —— 后者是唯一回归基线，结构一个字段都不动。
+    updateManifestPath: path.resolve(
+      overrides.updateManifestPath ??
+        process.env.UPDATE_MANIFEST_PATH ??
+        path.join(appRoot, layout.inBundle ? "update-mac.json" : "update.json"),
+    ),
+    platform,
+    macAppBundle: layout.inBundle,
+    macAppBundlePath: layout.bundlePath,
+    // 仅供测试注入「怎么把 helper 拉起来」；生产里留空 = 用 child_process.spawn。
+    macUpdateSpawn: overrides.macUpdateSpawn ?? null,
+    macUpdateCacheRoot: String(
+      overrides.macUpdateCacheRoot ?? process.env.ICW_UPDATE_CACHE_DIR ?? path.join(os.homedir(), "Library", "Caches", appName(), "update"),
+    ),
     updateManifestUrl: String(overrides.updateManifestUrl ?? process.env.UPDATE_MANIFEST_URL ?? "https://raw.githubusercontent.com/smallmj/Infinite-Canvas-Workbench/main/update.json").trim(),
     updateManifestUrlBackup: String(overrides.updateManifestUrlBackup ?? process.env.UPDATE_MANIFEST_URL_BACKUP ?? "https://www.modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/update.json").trim(),
     updateRemote: String(overrides.updateRemote ?? process.env.UPDATE_REMOTE ?? "origin").trim(),

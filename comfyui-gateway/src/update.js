@@ -4,6 +4,8 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
+import { applyMacAppUpdate, macLayout } from "./update-mac.js";
+
 import {
   applyPatchFiles,
   downloadPatch,
@@ -448,6 +450,10 @@ export async function restoreInterruptedUpdate(config) {
 
 export async function checkForUpdate(config, { fetchRemote = false } = {}) {
   const currentVersion = readCurrentVersion(config);
+  // mac 的 .app：产物里没有 .git，走的仍然是 archive 路径，但「怎么落地」不一样
+  // （原地换 payload + 自动重新拉起），所以对外明确报一个 installMode。
+  const layout = macLayout({ appRoot: config.appRoot, platform: config.platform || process.platform });
+  const macBundle = config.macAppBundle === true || layout.inBundle;
   const installType = isGitRepo(config) ? "git" : "archive";
   const warnings = [];
   let manifest = readLocalManifest(config);
@@ -538,6 +544,9 @@ export async function checkForUpdate(config, { fetchRemote = false } = {}) {
     forceAvailable,
     patch,
     patchAvailable,
+    // 界面据此决定文案：app-bundle 是原地更新（不用重下整包），source 是源码树。
+    installMode: config.macAppBundle === false ? "source" : macBundle ? "app-bundle" : "source",
+    manifestPath: config.updateManifestPath,
     notes: String(manifest?.notes || ""),
     publishedAt: String(manifest?.publishedAt || ""),
     repository: String(manifest?.repository || ""),
@@ -545,6 +554,29 @@ export async function checkForUpdate(config, { fetchRemote = false } = {}) {
     remote: { name: config.updateRemote, branch, fetched: fetchRemote },
     warnings,
   };
+}
+
+/**
+ * 请启动器整体退出（不是只重启网关）。
+ *
+ * mac 的原地更新必须让 .app 里的 node 进程全部消失才能换文件；只重启网关的话，
+ * 旧启动器仍在跑，helper 会撞上「文件被占用」，而用户看到的是「更新成功但还是旧版」。
+ */
+async function requestLauncherQuit(config, { timeoutMs = 5000 } = {}) {
+  if (!config.macAppBundle) return false;
+  if (!config.launcherControlUrl) return false;
+  try {
+    const response = await fetch(`${config.launcherControlUrl}/quit-for-update`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok;
+  } catch {
+    // 启动器不在也没关系：helper 会等一阵再动手，实在不行还能靠用户手动重开。
+    return false;
+  }
 }
 
 function scheduleGatewayRestart(config) {
@@ -568,6 +600,42 @@ export async function applyUpdate(config, { dryRun = false, force = false } = {}
   try {
     const check = await checkForUpdate(config, { fetchRemote: true });
     if (!check.updateAvailable) throw updateError("已是最新版本", "up_to_date");
+    if (check.installType !== "git" && check.installMode === "app-bundle") {
+      if (!check.patch) throw updateError(check.applyReason || "此版本没有代码补丁，请下载完整包", "not_git_install");
+      // mac 的 .app：只能「暂存 + 交接」。覆盖发生在网关退出之后（见 update-mac.js），
+      // 因为要替换的代码此刻正在这个进程里跑。
+      if (dryRun) {
+        return { ok: true, dryRun: true, installMode: "app-bundle", currentVersion: check.currentVersion, latestVersion: check.latestVersion };
+      }
+      setUpdateProgress({ phase: "downloading", percent: 0, message: "" });
+      const staged = await applyMacAppUpdate(
+        config,
+        { patch: check.patch, version: check.latestVersion },
+        { spawnDetached: config.macUpdateSpawn, logger: (message) => setUpdateProgress({ message }) },
+      );
+      // 让启动器整个退出：.app 里的 node 正在跑这个网关，不退出就没法安全替换。
+      // 覆盖与重新拉起由已 detached 的 helper 完成，是它一直在等这一刻。
+      const quitRequested = await requestLauncherQuit(config);
+      setUpdateProgress({ phase: "done", percent: 100, message: "更新已就绪，正在重启" });
+      return {
+        ok: true,
+        dryRun: false,
+        installMode: "app-bundle",
+        staged: true,
+        currentVersion: check.currentVersion,
+        latestVersion: check.latestVersion,
+        version: staged.version,
+        jobFile: staged.jobFile,
+        bundlePath: staged.bundlePath,
+        changedFiles: staged.fileCount,
+        restartRequired: true,
+        // 不走「刷新网关」那条：整个 .app 会退出再起来，页面刷新会打在已关闭的端口上。
+        restarting: false,
+        autoRelaunch: true,
+        quitRequested,
+        message: "更新已就绪，工作台会自动退出并重新打开新版（无需手动操作）",
+      };
+    }
     if (check.installType !== "git") {
       if (!check.patch) throw updateError(check.applyReason || "此版本没有代码补丁，请下载完整包", "not_git_install");
       const result = await applyArchivePatch(config, { patch: check.patch, version: check.latestVersion, dryRun });

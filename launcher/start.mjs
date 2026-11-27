@@ -2085,6 +2085,19 @@ async function startControlServer(cfg) {
         res.end(JSON.stringify({ ok: true, pid: state.gatewayChild.pid }));
         return;
       }
+      // mac 的 .app 原地更新：网关把新 payload 暂存好、helper 已 detached 等着接管，
+      // 这里唯一的职责是让**整个启动器连同网关子进程**退出，把 .app 里的文件松开。
+      // 不做「只重启网关」：旧启动器还在跑，helper 就换不了文件。
+      //
+      // 不停止接管的 ComfyUI：更新完会自动重新拉起，用户开着的窗口不该被顺手关掉
+      // （ADR 0001 —— adopt 模式下不夺所有权）。
+      if (req.method === "POST" && pathname === "/quit-for-update") {
+        res.end(JSON.stringify({ ok: true, quitting: true }));
+        setTimeout(() => {
+          void shutdown(0, "更新已就绪，退出以便替换 .app", { stopAdoptedComfy: false });
+        }, 120);
+        return;
+      }
       if (req.method === "POST" && pathname === "/ensure-assistant") {
         res.setTimeout(900000);
         const body = await readJsonBody(req);

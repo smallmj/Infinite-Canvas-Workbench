@@ -68,6 +68,8 @@ const INCLUDE = [
 
 const EXCLUDE = [
     /^update\.json$/i,
+    // mac 的清单也不能进 Windows 补丁：两端的版本号一致但下载地址不同。
+    /^update-mac\.json$/i,
     /^data(\/|$)/i,
     /^models(\/|$)/i,
     /^node(\/|$)/i,

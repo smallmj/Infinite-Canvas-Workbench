@@ -109,3 +109,27 @@ test("build-patch rejects an obvious executable-config secret without leaking it
         await fsp.rm(base, { recursive: true, force: true });
     }
 });
+
+// 两端各有一份清单，且**不能互相串味**：
+//   update.json       Windows 用（结构一个字段都不动，唯一回归基线）
+//   update-mac.json   mac 用（同版本号，指向 mac 的 patch 与 dmg）
+// 补丁包里混进任何一份清单都会让另一端的客户端读到错误的下载地址。
+test("a Windows patch never contains either platform manifest", async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "build-patch-manifest-test-"));
+    try {
+        const root = await makeFixture(base);
+        await fsp.writeFile(path.join(root, "update.json"), JSON.stringify({ version: "v9.9.9" }), "utf8");
+        await fsp.writeFile(path.join(root, "update-mac.json"), JSON.stringify({ version: "v9.9.9", platform: "mac" }), "utf8");
+        const out = path.join(base, "out", "patch.zip");
+        const result = build(root, out);
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+        const entries = execFileSync(tar, ["-tf", out], { encoding: "utf8" })
+            .split(/\r?\n/)
+            .map((line) => line.replace(/^\.\//, "").trim())
+            .filter(Boolean);
+        assert.equal(entries.includes("update.json"), false, "Windows 补丁不能带 update.json（它会覆盖本地清单）");
+        assert.equal(entries.includes("update-mac.json"), false, "Windows 补丁不能带 mac 清单");
+    } finally {
+        await fsp.rm(base, { recursive: true, force: true });
+    }
+});

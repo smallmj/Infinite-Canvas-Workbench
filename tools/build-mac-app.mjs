@@ -35,6 +35,8 @@ const PAYLOAD_DIR = path.join("Contents", "Resources", "app");
 
 const PAYLOAD_ROOTS = [
     "VERSION",
+    // mac 自己的更新清单：.app 里的网关读它（update.json 是 Windows 的，结构不动）。
+    "update-mac.json",
     "CHANGELOG.md",
     "README.md",
     "LICENSE",
