@@ -5,9 +5,11 @@
 //   node tools/build-mac-app.mjs --out dist/mac [--root .] [--node <path>] [--no-dmg]
 //   node tools/build-mac-app.mjs --out dist/mac --node-cache .cache/node
 //   node tools/build-mac-app.mjs --out dist/mac --fetch-node     # 从 nodejs.org 下载并校验
+//   node tools/build-mac-app.mjs --out dist/mac --allow-host-node # 结构验证（不可分发）
 //
 // 普通构建**不联网**：内置运行时来自 `--node` / `ICW_NODE_BIN` / `--node-cache` 里已有的
-// 官方 tarball 解压结果；一个都没有时退化为宿主 node，并在输出里显著标出「仅结构验证」。
+// 官方 tarball 解压结果。一个都没有时**直接失败**（发布包必须自带运行时，否则换台机器
+// 就打不开）；只在结构验证时用 `--allow-host-node` 显式放行，产物标记为不可分发。
 //
 // 产物：
 //   dist/mac/Infinite Canvas Workbench.app
@@ -457,6 +459,9 @@ export async function buildMacApp({
     identifier = BUNDLE_ID,
     executable = "launch",
     version = "",
+    // 发布构建必须自带运行时：退回宿主 node 的包换台机器就打不开，默认硬失败。
+    allowHostNode = false,
+    env = process.env,
     logger = () => {},
     warn = () => {},
 } = {}) {
@@ -476,6 +481,42 @@ export async function buildMacApp({
         if (!fs.existsSync(path.join(repoRoot, required))) throw new Error(`缺少运行时文件：${required}`);
     }
 
+    // 先定运行时再动磁盘：宿主 node 的包只能做结构验证，不能发出去。
+    const node = resolveNodeBinary({
+        explicit: nodeBin,
+        env,
+        cacheRoot: nodeCache,
+        nodeVersion,
+        platform: "darwin",
+        arch: process.arch === "x64" ? "x64" : "arm64",
+    });
+    if (!node.bundled && !allowHostNode) {
+        throw new Error(
+            [
+                "发布构建必须自带 node 运行时，但这次只能退回宿主 node（bundled=false）。",
+                "这种包只在开发机上能跑，换一台机器就打不开，不能用做分发产物。",
+                "",
+                "怎么修（任选一条）：",
+                "  --node-version v26.12.1      # 与 .cache/node 里已解压 tarball 的版本对齐",
+                "  --node <path>                # 直接给一个官方 arm64 node 二进制",
+                "  --fetch-node                 # 联网下载并校验 SHASUMS256",
+                "  --allow-host-node            # 仅做结构验证：显式放行（产物不可分发）",
+                `当前宿主 node：${node.path}（${process.version}）`,
+                node.warning,
+            ].join("\n"),
+        );
+    }
+
+    try {
+        return await fillMacApp({ repoRoot, appPath, contentsDir, payloadRoot, name, identifier, executable, version: version || versionText, versionText, node, logger, warn });
+    } catch (error) {
+        // 失败时不能留下半个 .app：看到目录存在就会被当成打成功了。
+        await fsp.rm(appPath, { recursive: true, force: true }).catch(() => {});
+        throw error;
+    }
+}
+
+async function fillMacApp({ repoRoot, appPath, contentsDir, payloadRoot, name, identifier, executable, version, versionText, node, logger, warn }) {
     await fsp.rm(appPath, { recursive: true, force: true });
     await fsp.mkdir(payloadRoot, { recursive: true });
     await fsp.mkdir(path.join(contentsDir, "MacOS"), { recursive: true });
@@ -502,14 +543,7 @@ export async function buildMacApp({
         warn("缺少 launcher/gateway-deps.zip：首次启动时启动器会尝试下载网关依赖，离线环境下会失败");
     }
 
-    // 内置运行时。
-    const node = resolveNodeBinary({
-        explicit: nodeBin,
-        cacheRoot: nodeCache,
-        nodeVersion,
-        platform: "darwin",
-        arch: process.arch === "x64" ? "x64" : "arm64",
-    });
+    // 内置运行时（已在 buildMacApp 里定好并断言过）。
     const nodeDest = path.join(payloadRoot, "node", "bin", "node");
     await fsp.mkdir(path.dirname(nodeDest), { recursive: true });
     await fsp.copyFile(node.path, nodeDest);
@@ -541,6 +575,8 @@ export async function buildMacApp({
         version: version || versionText,
         node: { path: node.path, source: node.source, bundled: node.bundled, version: nodeVersionActual, warning: node.warning },
         bundledNode: { version: nodeVersionActual, source: node.source, bundled: node.bundled },
+        // 只有自带运行时的包才是可分发产物；结构验证包不能被误当成 release。
+        distributable: node.bundled,
     };
 }
 
@@ -628,6 +664,7 @@ async function main() {
     const nodeCache = argValue(argv, "node-cache", path.join(root, ".cache", "node"));
     const nodeVersion = argValue(argv, "node-version", "");
     const wantDmg = !argv.includes("--no-dmg");
+    const allowHostNode = argv.includes("--allow-host-node");
     const logger = (message) => console.error(message);
     const warnings = [];
 
@@ -641,6 +678,7 @@ async function main() {
         nodeCache: fs.existsSync(nodeCache) ? nodeCache : "",
         nodeVersion,
         name,
+        allowHostNode,
         version: argValue(argv, "version", ""),
         logger,
         warn: (message) => {
@@ -667,6 +705,7 @@ async function main() {
         dmgPath: dmg.dmgPath,
         dmgSizeBytes: dmg.dmgSizeBytes,
         node: built.node,
+        distributable: built.distributable,
         writableState: true,
         warnings,
     };

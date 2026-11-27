@@ -562,3 +562,105 @@ test("the failure message comes from this run, not an earlier one", { skip: darw
 // 启动器日志是**追加**的：一个用户跑过很多次之后，文件里有历史失败记录。
 // 报错提示必须只说**这一次**的原因，不能把上一次的占用者 PID 抄给用户
 // （「kill 27495」而 27495 早就没了，用户照着做只会更困惑）。
+
+/* ------------------------------------------- 「发布构建必须自带运行时」硬断言 */
+
+// 上一张工单踩到的坑：`node tools/build-mac-app.mjs` 不带 --node-version 时，
+// cache 目录名按宿主版本推（宿主 v22 而 cache 是 v26），于是**静默**退回宿主 node，
+// 打出一个能双击但换台机器就起不来的包，而输出里「仅结构验证」只是一行警告。
+// 发布时没人盯着警告。所以这条必须是硬失败：默认拒绝，只有显式逃生开关才放行。
+test("a build that falls back to the host node fails instead of silently shipping", { skip: darwinOnly }, async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-app-hostnode-"));
+    try {
+        const root = await fixture(base);
+        const out = path.join(base, "out");
+        // 没有 --node / ICW_NODE_BIN，cache 目录为空 → 只能退回宿主 node。
+        const env = { ...process.env, ICW_NODE_BIN: "" };
+        const result = spawnSync(
+            process.execPath,
+            [script, "--root", root, "--out", out, "--node-cache", path.join(base, "empty-cache"), "--no-dmg"],
+            { encoding: "utf8", timeout: 120000, env },
+        );
+        assert.notEqual(result.status, 0, `宿主 node 不该产出可分发包；stdout=${result.stdout}`);
+        const message = `${result.stderr}${result.stdout}`;
+        assert.match(message, /自带运行时|bundled/, `错误里必须说清是运行时问题：${message}`);
+        assert.match(message, /--node-version/, `错误里必须指出最可能的修法（--node-version）：${message}`);
+        assert.match(message, /--allow-host-node/, `错误里必须给出显式逃生开关：${message}`);
+        // 不能留下一个半成品 .app 让人误以为成功了。
+        assert.equal(fs.existsSync(path.join(out, "Infinite Canvas Workbench.app")), false, "失败时不该留下 .app");
+    } finally {
+        await fsp.rm(base, { recursive: true, force: true });
+    }
+});
+
+test("the explicit escape hatch allows a structure-only build and says so in the result", { skip: darwinOnly }, async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-app-escape-"));
+    try {
+        const root = await fixture(base);
+        const out = path.join(base, "out");
+        const result = spawnSync(
+            process.execPath,
+            [
+                script,
+                "--root", root,
+                "--out", out,
+                "--node-cache", path.join(base, "empty-cache"),
+                "--allow-host-node",
+                "--no-dmg",
+            ],
+            { encoding: "utf8", timeout: 120000, env: { ...process.env, ICW_NODE_BIN: "" } },
+        );
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+        const parsed = JSON.parse(result.stdout.trim().split("\n").pop());
+        // 放行了也要留下证据：产物本身不是可分发物。
+        assert.equal(parsed.node.bundled, false);
+        assert.equal(parsed.distributable, false);
+        assert.ok(parsed.warnings.some((warning) => /宿主|host|结构验证/.test(warning)), JSON.stringify(parsed.warnings));
+        assert.ok(fs.existsSync(parsed.appPath));
+    } finally {
+        await fsp.rm(base, { recursive: true, force: true });
+    }
+});
+
+test("a bundled runtime makes the build release-ready", { skip: darwinOnly }, async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-app-bundled-"));
+    try {
+        const root = await fixture(base);
+        const fakeNode = path.join(base, "fake-node");
+        await fsp.writeFile(fakeNode, "#!/bin/sh\necho v9.9.9\n", { mode: 0o755 });
+        const result = spawnSync(
+            process.execPath,
+            [script, "--root", root, "--out", path.join(base, "out"), "--node", fakeNode, "--no-dmg"],
+            { encoding: "utf8", timeout: 120000 },
+        );
+        assert.equal(result.status, 0, result.stderr || result.stdout);
+        const parsed = JSON.parse(result.stdout.trim().split("\n").pop());
+        assert.equal(parsed.node.bundled, true);
+        assert.equal(parsed.distributable, true);
+    } finally {
+        await fsp.rm(base, { recursive: true, force: true });
+    }
+});
+
+test("buildMacApp itself refuses a host-node payload unless allowed", { skip: darwinOnly }, async () => {
+    const base = await fsp.mkdtemp(path.join(os.tmpdir(), "icw-app-api-"));
+    try {
+        const root = await fixture(base);
+        await assert.rejects(
+            () => buildMacApp({ root, outDir: path.join(base, "out"), nodeCache: path.join(base, "nope"), env: { ICW_NODE_BIN: "" }, logger: () => {} }),
+            /自带运行时|bundled/,
+        );
+        const allowed = await buildMacApp({
+            root,
+            outDir: path.join(base, "out2"),
+            nodeCache: path.join(base, "nope"),
+            env: { ICW_NODE_BIN: "" },
+            allowHostNode: true,
+            logger: () => {},
+        });
+        assert.equal(allowed.node.bundled, false);
+        assert.equal(allowed.distributable, false);
+    } finally {
+        await fsp.rm(base, { recursive: true, force: true });
+    }
+});
