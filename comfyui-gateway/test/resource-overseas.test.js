@@ -181,3 +181,91 @@ test("a resource with only overseas sources says so readably instead of reportin
         await fsp.rm(root, { recursive: true, force: true });
     }
 });
+
+// 验收 #8 第 3 条落到**真实的随包索引**上。
+//
+// 上面几条用的是合成索引（host 无所谓，靠显式标记）。这条用的是会随包发布的
+// 那份 resources/index.json——里面既有 modelscope / hf-mirror，也有 huggingface
+// 与 github。开关关掉时如果还有任何一个境外主机会成为候选，用户的第一反应
+// 「怎么又连不上了」就会回来。所以这里直接对整个索引做全量断言。
+test("the shipped index offers no overseas candidate at all while the switch is off", async () => {
+    const indexPath = path.resolve(import.meta.dirname, "..", "resources", "index.json");
+    const shipped = JSON.parse(await fsp.readFile(indexPath, "utf8"));
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-overseas-shipped-"));
+    try {
+        await fsp.mkdir(path.join(root, "ComfyUI", "models"), { recursive: true });
+        const resourcesDir = path.join(root, "resources");
+        await fsp.mkdir(resourcesDir, { recursive: true });
+        await fsp.writeFile(path.join(resourcesDir, "index.json"), JSON.stringify(shipped), "utf8");
+
+        const manager = createResourceManager({
+            config: {
+                rootDir: root,
+                dataDir: path.join(root, "data"),
+                comfyDir: path.join(root, "ComfyUI"),
+                comfyWorkflowsDir: "",
+                resourcesIndexUrl: "",
+                resourcesFetchTimeoutMs: 1000,
+                resourceConcurrency: 1,
+            },
+            setup: { loaderOptions: () => ({}), status: () => ({ comfyReachable: true }), scan: async () => ({}) },
+            logger: null,
+            allowOverseas: () => false,
+        });
+        await manager.init();
+        const ids = manager.status().resources.filter((item) => item.type === "model").map((item) => item.id);
+        assert.ok(ids.length > 20, `shipped index should have plenty of models: ${ids.length}`);
+        const plan = manager.plan({ ids });
+        const hosts = new Set();
+        for (const entry of plan.entries) for (const source of entry.sources) if (source.host) hosts.add(source.host);
+        assert.ok(hosts.size > 0, "the plan must expose the candidate hosts it would use");
+        const overseas = [...hosts].filter((host) => /(^|\.)(huggingface\.co|github\.com|githubusercontent\.com|civitai\.com)$/.test(host));
+        assert.deepEqual(overseas, [], `no overseas host may be a candidate while the switch is off: ${JSON.stringify([...hosts])}`);
+        // 而且国内源确实在（否则这条断言会因为「一个源都没有」而假通过）。
+        assert.ok([...hosts].some((host) => /modelscope\.cn$|hf-mirror\.com$|aifasthub\.com$/.test(host)), JSON.stringify([...hosts]));
+        assert.equal(plan.allowOverseas, false);
+    } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+test("turning the switch on appends overseas hosts without dropping the domestic ones", async () => {
+    const indexPath = path.resolve(import.meta.dirname, "..", "resources", "index.json");
+    const shipped = JSON.parse(await fsp.readFile(indexPath, "utf8"));
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-overseas-shipped-on-"));
+    const hostsFor = async (allowOverseas) => {
+        const resourcesDir = path.join(root, "resources");
+        await fsp.mkdir(resourcesDir, { recursive: true });
+        await fsp.writeFile(path.join(resourcesDir, "index.json"), JSON.stringify(shipped), "utf8");
+        const manager = createResourceManager({
+            config: {
+                rootDir: root,
+                dataDir: path.join(root, "data"),
+                comfyDir: path.join(root, "ComfyUI"),
+                comfyWorkflowsDir: "",
+                resourcesIndexUrl: "",
+                resourcesFetchTimeoutMs: 1000,
+                resourceConcurrency: 1,
+            },
+            setup: { loaderOptions: () => ({}), status: () => ({ comfyReachable: true }), scan: async () => ({}) },
+            logger: null,
+            allowOverseas: () => allowOverseas,
+        });
+        await manager.init();
+        const ids = manager.status().resources.filter((item) => item.type === "model").map((item) => item.id);
+        const plan = manager.plan({ ids });
+        const hosts = new Set();
+        for (const entry of plan.entries) for (const source of entry.sources) if (source.host) hosts.add(source.host);
+        return hosts;
+    };
+    try {
+        await fsp.mkdir(path.join(root, "ComfyUI", "models"), { recursive: true });
+        const off = await hostsFor(false);
+        const on = await hostsFor(true);
+        // 打开是「追加」：关闭时的每一个候选源在打开后仍然在。
+        for (const host of off) assert.ok(on.has(host), `turning the switch on must not drop ${host}`);
+        assert.ok([...on].some((host) => /huggingface\.co$|github\.com$/.test(host)), JSON.stringify([...on]));
+    } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
