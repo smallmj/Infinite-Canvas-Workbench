@@ -125,14 +125,21 @@ export async function downloadPatch(url, destination, expectedSize = 0, timeoutM
   }
 }
 
-/** 解压 zip/tar.gz。mac 上系统 tar 认得 zip，Windows 优先用 bsdtar，退 PowerShell。 */
+/**
+ * 解压 zip/tar.gz。
+ * mac / Linux 上系统 tar 是 bsdtar，认得 zip；Windows 优先用同名的 bsdtar，退 PowerShell。
+ *
+ * 兜底手段只在它真的存在的平台上尝试：在 mac 上拼一个 `C:\Windows\...\powershell.exe`
+ * 去 spawn，报错里就会带出那个路径 —— 用户看到「Windows 路径」只会以为自己装错了包，
+ * 而真正的原因（下载半截 / 不是 zip）被埋掉了。
+ */
 export async function extractPatch(archive, destination) {
   await fsp.rm(destination, { recursive: true, force: true });
   await fsp.mkdir(destination, { recursive: true });
   const errors = [];
-  const systemRoot = process.env.SystemRoot || "C:\\Windows";
-  const bsdtar = path.join(systemRoot, "System32", "tar.exe");
-  const tarCommand = process.platform === "win32" && fs.existsSync(bsdtar) ? bsdtar : "tar";
+  const systemRoot = process.env.SystemRoot || "";
+  const bsdtar = systemRoot ? path.join(systemRoot, "System32", "tar.exe") : "";
+  const tarCommand = process.platform === "win32" && bsdtar && fs.existsSync(bsdtar) ? bsdtar : "tar";
   try {
     await execFileAsync(tarCommand, ["-xf", path.basename(archive), "-C", destination], {
       cwd: path.dirname(archive),
@@ -141,10 +148,14 @@ export async function extractPatch(archive, destination) {
     });
     return;
   } catch (error) {
-    errors.push(`tar: ${String(error?.stderr || error?.message || error).trim()}`);
+    errors.push(`tar: ${firstLine(error?.stderr || error?.message || error)}`);
+  }
+  if (process.platform !== "win32") {
+    // 没有第二条路可走：直说这个包解不开，别把平台外的工具拉进来。
+    throw new Error(`补丁解压失败：${errors.join("；")}（文件可能没下载完整，重试一次）`);
   }
   try {
-    const powershell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const powershell = path.join(systemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
     await execFileAsync(
       powershell,
@@ -152,9 +163,16 @@ export async function extractPatch(archive, destination) {
       { timeout: 120000, windowsHide: true },
     );
   } catch (error) {
-    errors.push(`PowerShell: ${String(error?.stderr || error?.message || error).trim()}`);
+    errors.push(`PowerShell: ${firstLine(error?.stderr || error?.message || error)}`);
     throw new Error(`补丁解压失败：${errors.join("；")}`);
   }
+}
+
+/** 命令输出常常是多行 + 尾随空行；报错只留第一句有意义的话。 */
+function firstLine(value) {
+  const text = String(value || "").trim();
+  const line = text.split(/\r?\n/).map((part) => part.trim()).find(Boolean) || text;
+  return line.length > 200 ? `${line.slice(0, 200)}…` : line;
 }
 
 /** 递归列文件（跳过符号链接：补丁里的链接会指到包外）。 */
