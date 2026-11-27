@@ -553,6 +553,10 @@ export default {
             savedAddressChanged: "已保存，执行端地址已切换并立即生效。",
             savedModeChanged: "已保存，连接方式已切换并立即生效。",
             savedNothingChanged: "已保存（与之前一致）。",
+            allowOverseasLabel: "允许国外下载源",
+            allowOverseasOn: "允许",
+            allowOverseasOff: "只走国内",
+            allowOverseasHint: "关闭时只从国内镜像（魔搭 / hf-mirror 等）下载；打开后国外源只作为兜底追加到候选末尾，国内源仍然优先，不会改用国外源。",
             headline: {
                 spawn: "三层全部可用：由工作台托管的执行端",
                 adopt: "连接层与控制层可用：接管本机已在运行的执行端",

@@ -1,9 +1,10 @@
-import { App, Button, Form, Input, Radio, Tag } from "antd";
+import { App, Button, Form, Input, Radio, Switch, Tag } from "antd";
 import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, Save, ShieldAlert, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { Capabilities, ConnectionConfig, ConnectionMode } from "@/lib/comfy-connection";
+import { describeOverseasSwitch } from "@/lib/resource-install";
 import { connectionModeLabels, describeConnectionChanged, isModeDisabledReason, summarizeCapabilities } from "@/lib/comfy-connection";
 import { fetchComfyConnection, saveComfyConnection } from "@/services/api/comfy-connection";
 
@@ -52,13 +53,15 @@ export function ConfigComfyConnection() {
         const values = form.getFieldsValue();
         setSaving(true);
         try {
-            // 只提交这个 tab 拥有的字段：allowOverseas / mpsMemoryRatio 归资源中心那几张工单，
-            // 在这里顺手带上会把用户的既有设置覆盖成表单的默认值。
+            // allowOverseas 与连接配置同源（data/comfy-connection.json），也在这个 tab
+            // 上暴露：它管的是「下载源要不要并入国外」，用户找它的地方就是设置页。
+            // mpsMemoryRatio 仍归资源中心那几张工单，不在这里顺手覆盖。
             const payload = await saveComfyConnection({
                 mode: values.mode,
                 url: String(values.url || "").trim(),
                 token: String(values.token || "").trim(),
                 comfyDir: String(values.comfyDir || "").trim(),
+                allowOverseas: values.allowOverseas === true,
             });
             const changed = describeConnectionChanged(savedConfig || {}, payload.connection);
             apply(payload);
@@ -71,6 +74,8 @@ export function ConfigComfyConnection() {
     };
 
     const summary = capabilities ? summarizeCapabilities(capabilities, { reachable }) : null;
+    // 提示文案是静态的（开关的「语义」不随值改变），所以直接用键，不读表单值。
+    const overseasHintKey = describeOverseasSwitch(false).hintKey;
     const modeHintKey = (mode: ConnectionMode) => `config.comfyConnection.modes.${mode}.hint`;
 
     if (loading) {
@@ -117,6 +122,13 @@ export function ConfigComfyConnection() {
                         <Input.Password placeholder={t("config.comfyConnection.tokenPlaceholder")} autoComplete="off" />
                     </Form.Item>
                 </div>
+
+                {/* 国外源开关。默认关 = 只走国内源；打开是把国外源作为**兜底**
+                    追加到候选末尾，不是替换国内源。文案必须说清这一点，
+                    否则用户会以为打开它就改走国外。 */}
+                <Form.Item name="allowOverseas" label={t("config.comfyConnection.allowOverseasLabel")} extra={t(overseasHintKey)} valuePropName="checked" className="mb-4">
+                    <Switch checkedChildren={t("config.comfyConnection.allowOverseasOn")} unCheckedChildren={t("config.comfyConnection.allowOverseasOff")} />
+                </Form.Item>
 
                 <div className="flex flex-wrap items-center gap-2">
                     <Button type="primary" icon={<Save className="size-4" />} loading={saving} onClick={() => void save()}>

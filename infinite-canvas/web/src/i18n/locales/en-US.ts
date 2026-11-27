@@ -553,6 +553,10 @@ export default {
             savedAddressChanged: "Saved. The executor address switched and is already in effect.",
             savedModeChanged: "Saved. The connection method switched and is already in effect.",
             savedNothingChanged: "Saved (unchanged).",
+            allowOverseasLabel: "Allow overseas download sources",
+            allowOverseasOn: "Allowed",
+            allowOverseasOff: "Domestic only",
+            allowOverseasHint: "Off means downloads only come from domestic mirrors (ModelScope, hf-mirror, …). Turning it on appends overseas sources as a fallback at the end of the candidate list; domestic sources still come first.",
             headline: {
                 spawn: "All three layers available: executor managed by the workbench",
                 adopt: "Connection and control available: adopting a local executor already running",

@@ -82,6 +82,16 @@ function readJson(file) {
     }
 }
 
+// 面向用户的体积文案。GB 保留一位、MB/字节不保留小数，
+// 这样「还差 11.0 GB」这种句子里不会出现无意义的精度。
+function formatByteSize(bytes) {
+    const value = Math.max(0, Number(bytes) || 0);
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+    if (value >= 1024 ** 2) return `${Math.round(value / 1024 ** 2)} MB`;
+    if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+    return `${Math.round(value)} B`;
+}
+
 function targetParts(target) {
     const parts = String(target || "").replace(/\\/g, "/").split("/").filter(Boolean);
     if (!parts.length || parts.some((part) => part === ".." || part === ".")) throw new Error(`非法资源路径：${target}`);
@@ -622,10 +632,17 @@ export function createResourceManager({
     platform = () => process.platform,
     // 节点装后 import 复验用的解释器：执行端自己的那个。空串表示解析不到。
     nodePython = null,
+    // 目标目录的可用字节数。注入是为了让「差多少」这件事可测：
+    // 真机上造不出一个「刚好差 11GB」的文件系统，而这条断言正是本工单的核心。
+    // 返回 null / undefined 表示测不出来（不是 0）——那样的话不许假装够。
+    freeBytes = null,
 } = {}) {
     const indexPath = config.resourcesIndexPath || path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
     const lockPath = path.join(config.dataDir, "resource-lock.json");
+    // 任务落盘（PLAN §6.5）。网关重启后靠这份文件把没装完的任务接着跑完，
+    // 只靠内存的话「下载中断后能续」这件事要等用户再点一次安装才成立。
+    const jobsPath = config.resourceJobsPath || path.join(config.dataDir, "resource-jobs.json");
     const jobs = new Map();
     const inventoryCache = new Map();
     let index = null;
@@ -2091,11 +2108,191 @@ export function createResourceManager({
     function updateJob(job) {
         job.updatedAt = nowIso();
         job.restartRequired = Boolean(job.items?.some((item) => item.restartRequired));
+        // 任务级平台缺口 = 开任务时就被挡在门外的那批（platformGaps）+ 跑到一半
+        // 发现「装上了但加载不了」而回滚的那批（item.platformGap）。
+        // 两者对用户是同一句话：这台机器跑不了它，重试没有意义。
+        const skipped = (job.skippedPlatformGaps || []).map((entry) => ({ ...entry, kind: "platform" }));
+        const fromItems = (job.items || [])
+            .filter((item) => item.platformGap)
+            .map((item) => ({
+                id: item.id,
+                label: item.label || item.id,
+                kind: item.platformGap.kind || "platform",
+                reason: item.platformGap.reason || item.error || "",
+                hint: item.hint || "",
+                rolledBack: item.status === "error",
+            }));
+        const merged = new Map();
+        for (const entry of [...skipped, ...fromItems]) merged.set(entry.id, entry);
+        job.platformGaps = [...merged.values()];
         jobs.set(job.id, job);
         while (jobs.size > JOB_LIMIT) {
             const oldest = [...jobs.keys()].find((id) => jobs.get(id)?.status !== "running");
             if (!oldest) break;
             jobs.delete(oldest);
+        }
+        persistJobs();
+    }
+
+    // ---- 任务落盘 ----------------------------------------------------------
+    //
+    // 存什么：恢复一个任务**只需要**五件事——它要装哪些资源、每项到了哪一步、
+    // 已经下了多少字节、什么时候建的、最后是什么状态。所以磁盘上就存这些，
+    // 不存 controllers / AbortController 这类只属于当前进程的东西。
+    //
+    // 不存什么：`job` 对象本身（含 Map 与 signal）不能序列化，一旦整份写盘就会
+    // 在重启后读出半截结构，反而更难排查。这里做的是显式的白名单投影。
+
+    function persistedJob(job) {
+        return {
+            id: job.id,
+            status: job.status,
+            message: job.message || "",
+            error: job.error || "",
+            createdAt: job.createdAt,
+            updatedAt: job.updatedAt,
+            // 恢复时要按同一组 id 重新选一次资源：索引可能在重启期间换过版本，
+            // 重放字符串 id 让 selectResources 做它本来就在做的依赖闭包与退休过滤。
+            ids: Array.isArray(job.request?.ids) ? job.request.ids : job.items.map((item) => item.id),
+            packs: Array.isArray(job.request?.packs) ? job.request.packs : [],
+            workflows: Array.isArray(job.request?.workflows) ? job.request.workflows : [],
+            optionalIds: Array.isArray(job.request?.optionalIds) ? job.request.optionalIds : [],
+            items: (job.items || []).map((item) => ({
+                id: item.id,
+                label: item.label || item.id,
+                type: item.type || "model",
+                status: item.status,
+                bytes: Number(item.bytes) || 0,
+                size: Number(item.size) || 0,
+                source: item.source || null,
+                error: item.error || "",
+                hint: item.hint || "",
+                path: item.path || "",
+                skipped: Boolean(item.skipped),
+                restartRequired: Boolean(item.restartRequired),
+                importChecked: Boolean(item.importChecked),
+                platformGap: item.platformGap || undefined,
+            })),
+            platformGaps: job.platformGaps || [],
+            skippedPlatformGaps: job.skippedPlatformGaps || [],
+        };
+    }
+
+    // 直接排进 writeJsonAtomic 的串行队列，不用定时器合并。
+    //
+    // 这里刻意不延迟：延迟写会在「任务刚好结束、用户刚好关掉网关」时留下一个
+    // 待触发的定时器，而它随后会用 mkdir 把已经删掉的目录重新变出来
+    // （测试清理与真实的目录迁移都会撞上这个形状）。进度更新本身已经被
+    // 下载侧的 250ms 节流过，直接排队的写频率是可接受的。
+    // 同步写。
+    //
+    // 这里用同步写不是偷懒：任务落盘的全部价值在于「进程被杀掉的那一刻，磁盘上
+    // 的记录是对的」。异步写会让「中断」与「落盘」之间出现一个窗口，窗口里被杀
+    // 就等于什么都没存；而这份 JSON 只有几 KB、写入频率被下载侧的 250ms 节流，
+    // 同步写一次是微秒级的事。代价明确且远小于「记录丢了」。
+    function persistJobs() {
+        const dir = path.dirname(jobsPath);
+        // dataDir 归 config 所有（网关启动时就建好了），这里不替它造目录：
+        // 一旦允许 mkdir，一个收尾中的写入就会把「刚被清理掉的目录」重新变出来。
+        if (!fs.existsSync(dir)) return;
+        const payload = { version: 1, updatedAt: nowIso(), jobs: [...jobs.values()].map((job) => persistedJob(job)) };
+        const temp = `${jobsPath}.${process.pid}.tmp`;
+        try {
+            fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+            fs.renameSync(temp, jobsPath);
+        } catch (error) {
+            try {
+                fs.rmSync(temp, { force: true });
+            } catch {
+                /* 临时文件清不掉不影响主流程 */
+            }
+            logger?.warn?.(`任务落盘失败：${error.message}`);
+        }
+    }
+
+    function loadPersistedJobs() {
+        const data = readJson(jobsPath);
+        if (!data || data.version !== 1 || !Array.isArray(data.jobs)) return [];
+        return data.jobs.filter((entry) => entry && typeof entry.id === "string" && Array.isArray(entry.items));
+    }
+
+    // 启动时把上次没跑完的任务接着跑。
+    //
+    // 三类记录分别处理：
+    //   - 终态（done/error/canceled）：只恢复成可读的记录，不再执行；
+    //   - running：重建 job 并对仍是 queued 的项重新排队，从 .part 续下；
+    //   - 引用的资源已不在索引里：直接判 error 并写明原因——不能让它永远 running，
+    //     那既会让界面一直转圈，也会一直占着单飞锁。
+    async function resumePersistedJobs() {
+        const stored = loadPersistedJobs();
+        if (!stored.length) return;
+        for (const entry of stored) {
+            if (jobs.has(entry.id)) continue;
+            const job = {
+                id: entry.id,
+                status: entry.status,
+                message: entry.message || "",
+                createdAt: entry.createdAt || nowIso(),
+                updatedAt: entry.updatedAt || nowIso(),
+                error: entry.error || "",
+                request: {
+                    ids: entry.ids || [],
+                    packs: entry.packs || [],
+                    workflows: entry.workflows || [],
+                    optionalIds: entry.optionalIds || [],
+                },
+                items: (entry.items || []).map((item) => ({ ...item })),
+                platformGaps: entry.platformGaps || [],
+                skippedPlatformGaps: entry.skippedPlatformGaps || [],
+                controllers: new Map(),
+            };
+            jobs.set(job.id, job);
+            if (job.status !== "running") continue;
+            const unfinished = job.items.filter((item) => item.status !== "done" && item.status !== "skipped");
+            if (!unfinished.length) {
+                job.status = "done";
+                job.message = "资源已就绪";
+                continue;
+            }
+            // 已经装好的项不再重下；剩下的回到队列，落点重算（索引可能变过）。
+            const runnable = [];
+            const unknown = [];
+            for (const item of unfinished) {
+                const resource = resourceById(item.id);
+                if (!resource) {
+                    unknown.push(item);
+                    continue;
+                }
+                item.status = "queued";
+                item.error = "";
+                runnable.push(item);
+            }
+            for (const item of unknown) {
+                item.status = "error";
+                item.error = "这个资源已经不在当前资源索引里，无法续传；请重新扫描后再次安装。";
+            }
+            if (!runnable.length) {
+                job.status = "error";
+                job.message = "上次的安装无法续传：索引已变化";
+                job.error = "所有未完成的资源都不在当前索引里";
+                continue;
+            }
+            job.status = "running";
+            job.message = `继续上次未完成的安装（${runnable.length} 项）`;
+            logger?.info?.(`恢复未完成的资源安装 ${job.id}：${runnable.length} 项`);
+            // 真实重启后的第一件事就是续下：不占用 activeJob 的互斥语义之外的路径，
+            // 但也绝不能让两个恢复任务并行。
+            if (activeJob) continue;
+            activeJob = job;
+            void runJob(job)
+                .catch((error) => {
+                    job.status = "error";
+                    job.error = truncate(error.message || String(error), 500);
+                    updateJob(job);
+                })
+                .finally(() => {
+                    if (activeJob === job) activeJob = null;
+                });
         }
     }
 
@@ -2176,15 +2373,54 @@ export function createResourceManager({
         return problems;
     }
 
-    function selectResources({ ids = [], packs = [] } = {}) {
-        const selected = new Set();
+    // 一个工作流 id 背后的功能包与硬依赖。
+    //
+    // 用户的入口是「工作流」，功能的单位是「包」。两者必须能对上：
+    // 包里的 workflowDependencies 就是那个对应关系；只在 pack.workflows 里
+    // 出现、没有依赖条目的工作流，退化成「这个包除可选资源以外的全部资源」。
+    function workflowSelection(workflowId) {
+        const id = String(workflowId || "");
+        const found = { pack: null, required: [], optional: [] };
+        for (const pack of index?.packs || []) {
+            if (!pack || typeof pack !== "object") continue;
+            const deps = pack.workflowDependencies || {};
+            const declared = Object.prototype.hasOwnProperty.call(deps, id);
+            const listed = Array.isArray(pack.workflows) && pack.workflows.includes(id);
+            if (!declared && !listed) continue;
+            found.pack = pack;
+            const optional = new Set((pack.optionalResources || []).filter((entry) => !isRetiredResourceId(entry)));
+            const ids = declared
+                ? (deps[id] || [])
+                : // 没有依赖声明：按包内容取，可选资源仍要用户自己勾。
+                  (pack.resources || []).filter((entry) => !optional.has(entry));
+            found.required = ids.filter((entry) => !isRetiredResourceId(entry));
+            found.optional = [...optional];
+            break;
+        }
+        return found;
+    }
+
+    /**
+     * 一次选择的完整展开结果。
+     *
+     * 与 `selectResources` 的差别只在**分组**：同一个资源可能既是某个工作流的
+     * 硬依赖、又出现在某个包的可选清单里。分组的口径是「对这次选择而言」——
+     * 硬依赖永远算 required（可选被硬依赖了就不再可选），剩下的才算 optional。
+     */
+    function resolveSelection({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
+        const required = new Set();
         const add = (id) => {
             const resource = resourceById(id);
             if (!resource) throw new Error(`资源不存在：${id}`);
-            selected.add(id);
+            required.add(String(id));
             for (const dependency of resource.requires || []) add(dependency);
         };
         for (const id of ids) add(String(id));
+        for (const workflowId of workflows) {
+            const found = workflowSelection(workflowId);
+            if (!found.pack) throw new Error(`工作流不存在或没有声明资源依赖：${workflowId}`);
+            for (const id of found.required) add(id);
+        }
         for (const packId of packs) {
             const pack = index?.packs?.find((item) => item.id === packId);
             if (!pack) throw new Error(`功能包不存在：${packId}`);
@@ -2193,6 +2429,31 @@ export function createResourceManager({
                 if (isRetiredResourceId(id)) continue;
                 add(id);
             }
+        }
+        // 可选集合：本次涉及的工作流/包声明出来的可选资源，减去已经是硬依赖的那些。
+        const optional = new Set();
+        const packsInvolved = new Set();
+        for (const workflowId of workflows) {
+            const found = workflowSelection(workflowId);
+            if (found.pack) packsInvolved.add(found.pack.id);
+        }
+        for (const packId of packs) packsInvolved.add(String(packId));
+        for (const packId of packsInvolved) {
+            const pack = index?.packs?.find((item) => item.id === packId);
+            for (const id of pack?.optionalResources || []) {
+                if (isRetiredResourceId(id)) continue;
+                if (required.has(String(id))) continue;
+                optional.add(String(id));
+            }
+        }
+        // 用户勾了的可选资源：进安装清单，但**分组仍是可选**——
+        // 把它改判成硬依赖会让界面显示「这个工作流必须装它」，那是错的。
+        const requestedOptional = new Set();
+        for (const id of optionalIds) {
+            if (!resourceById(id)) throw new Error(`资源不存在：${id}`);
+            requestedOptional.add(String(id));
+            optional.delete(String(id));
+            for (const dependency of resourceById(id).requires || []) add(dependency);
         }
         // Dependencies first so bake jobs can run after their inputs.
         const ordered = [];
@@ -2204,8 +2465,21 @@ export function createResourceManager({
             for (const dependency of resource?.requires || []) visit(dependency);
             ordered.push(resource);
         };
-        for (const id of selected) visit(id);
-        return ordered;
+        for (const id of required) visit(id);
+        for (const id of requestedOptional) visit(id);
+        const optionalList = [...optional].filter((id) => resourceById(id) && !required.has(id) && !requestedOptional.has(id));
+        return {
+            requiredIds: [...required].filter((id) => resourceById(id)),
+            optionalIds: optionalList,
+            requestedOptionalIds: [...requestedOptional],
+            // plan 要展示全部（含默认不选的可选）；install 只跑 required + 勾选的。
+            displayOrdered: [...ordered, ...optionalList.map((id) => resourceById(id)).filter(Boolean)],
+            ordered,
+        };
+    }
+
+    function selectResources(options = {}) {
+        return resolveSelection(options).ordered;
     }
 
     function throwIfCanceled(signal) {
@@ -2335,9 +2609,18 @@ export function createResourceManager({
         await assertWritable(path.dirname(target));
         const sources = installSources(resource, allowOverseas?.());
         if (resource.size) {
+            // 与开任务前的预检同一套口径（同一个系数、同一种说法）：
+            // 两处不一致会让用户先看到「够」再看到「不够」。
             const free = await fsp.statfs(path.dirname(target)).catch(() => null);
-            if (free && free.bavail * free.bsize < resource.size * 1.05) {
-                throw new Error(`磁盘空间不足：需要约 ${(resource.size / 1024 ** 3).toFixed(1)}GB`);
+            const need = Math.round(Number(resource.size) * DISK_SAFETY_FACTOR);
+            if (free && free.bavail * free.bsize < need) {
+                const shortfall = need - Math.round(free.bavail * free.bsize);
+                const error = new Error(
+                    `磁盘空间不足：这个文件要 ${formatByteSize(resource.size)}（盘上需 ${formatByteSize(need)}），` +
+                        `目标盘只剩 ${formatByteSize(free.bavail * free.bsize)}，还差 ${formatByteSize(shortfall)}。`,
+                );
+                error.code = "insufficient_disk_space";
+                throw error;
             }
         }
         let lastError = null;
@@ -3201,14 +3484,22 @@ export function createResourceManager({
         inventoryCache.clear();
         clearExtraModelPathsCache();
         if (job.status === "running") {
-            const failed = job.items.filter((item) => item.status === "error").length;
+            const failedItems = job.items.filter((item) => item.status === "error");
+            const failed = failedItems.length;
             const hinted = job.items.some((item) => item.status === "error" && item.hint);
+            // 「联网失败可以重试」与「这台机器跑不了」是两句不同的话。
+            // 只报「N 项失败，用备用源重试」会把用户送进一个注定失败的重试循环。
+            const gaps = failedItems.filter((item) => item.platformGap).length + (job.skippedPlatformGaps || []).length;
             job.status = failed ? "error" : "done";
             job.message = failed
-                ? hinted
-                    ? `${failed} 项失败，其中本机编译失败，请按提示交给 AI Agent 处理`
-                    : `${failed} 项失败，请查看日志或用备用源重试`
-                : "资源已就绪";
+                ? gaps && gaps === failed + (job.skippedPlatformGaps || []).length
+                    ? `${gaps} 项在当前平台不可用（已跳过或回滚），重试不会改变结果`
+                    : hinted
+                      ? `${failed} 项失败，其中本机编译失败，请按提示交给 AI Agent 处理`
+                      : `${failed} 项失败，请查看日志或用备用源重试`
+                : gaps
+                  ? `资源已就绪（${gaps} 项在当前平台不可用，已跳过）`
+                  : "资源已就绪";
             job.error = failed ? "部分资源安装失败" : "";
         }
         updateJob(job);
@@ -3222,6 +3513,94 @@ export function createResourceManager({
 
     let activeJob = null;
 
+    // 下载盘余量预检的保守系数：解压、临时 .part、节点 scratch 都要地方。
+    // 这个数原本只活在下载那一处；现在提前到开任务之前，两处必须同一个值，
+    // 否则用户会看到「清单说够」然后「下载说不够」。
+    const DISK_SAFETY_FACTOR = 1.05;
+
+    // 可用字节。注入优先（测试要能造出「刚好差一截」的盘），否则问文件系统。
+    //
+    // 注入函数返回 null 表示「读不出来」（不是 0）；此时不许当成够。
+    // 用同步 statfs 是刻意的：`plan()` 是只读清单，调用方（含 HTTP 路由）把它当
+    // 一次同步取值来用；为了一个数字把整条链路改成 async 会波及所有既有调用点。
+    function freeBytesAt(dir) {
+        if (typeof freeBytes === "function") {
+            const injected = freeBytes(dir);
+            return injected === null || injected === undefined ? null : Math.max(0, Number(injected));
+        }
+        if (freeBytes !== null && freeBytes !== undefined) return Math.max(0, Number(freeBytes));
+        try {
+            const statfs = fs.statfsSync(dir);
+            return Math.max(0, Number(statfs.bavail) * Number(statfs.bsize));
+        } catch {
+            return null;
+        }
+    }
+
+    // 把「要下多少 / 要占多少 / 剩多少 / 差多少」算成一组数字。
+    //
+    // 为什么都要：「空间不足」是一句正确的废话，用户没法据此行动。
+    // 差 200MB 的人会去删一个缓存，差 120GB 的人会去换盘——判据就是这个差值。
+    // 每个落点单独算：一次安装可能跨两个盘（模型盘 + 插件盘），按最小值判。
+    function diskHeadroomFor(entries) {
+        const requiredBytes = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.size) || 0), 0);
+        if (!requiredBytes) return { checked: true, ok: true, requiredBytes: 0, reserveBytes: 0, freeBytes: null, shortfallBytes: 0, message: "" };
+        // 下载量是用户看到的「要下多少」；盘上真实占用还要算上解压与 .part 的余量。
+        const reserveBytes = Math.round(requiredBytes * DISK_SAFETY_FACTOR);
+        const dirs = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        let free = null;
+        for (const dir of dirs) {
+            const value = freeBytesAt(dir);
+            // 一个落点测不出来时不当成够：宁可少报，不可虚报。
+            if (value === null) {
+                free = null;
+                break;
+            }
+            free = free === null ? value : Math.min(free, value);
+        }
+        if (free === null) {
+            return {
+                checked: false,
+                ok: true,
+                requiredBytes,
+                reserveBytes,
+                freeBytes: null,
+                shortfallBytes: 0,
+                message: "无法读取目标磁盘的剩余空间（statfs 失败），本次没有做余量预检。",
+            };
+        }
+        const shortfallBytes = Math.max(0, reserveBytes - free);
+        return {
+            checked: true,
+            ok: shortfallBytes === 0,
+            requiredBytes,
+            reserveBytes,
+            freeBytes: free,
+            shortfallBytes,
+            dirs,
+            factor: DISK_SAFETY_FACTOR,
+            message:
+                shortfallBytes === 0
+                    ? ""
+                    : `磁盘空间不足：这次要下 ${formatByteSize(requiredBytes)}（盘上需 ${formatByteSize(reserveBytes)}），` +
+                      `目标盘只剩 ${formatByteSize(free)}，还差 ${formatByteSize(shortfallBytes)}。`,
+        };
+    }
+
+    function diskHeadroomError(headroom) {
+        const error = new Error(headroom.message);
+        error.status = 409;
+        error.code = "insufficient_disk_space";
+        // 结构化一份：界面要拿它排版，不该去正则里抠数字。
+        error.disk = {
+            requiredBytes: headroom.requiredBytes,
+            freeBytes: headroom.freeBytes,
+            shortfallBytes: headroom.shortfallBytes,
+            targets: headroom.dirs || [],
+        };
+        return error;
+    }
+
     /**
      * 只读清单：不下载、不写盘，把「这次安装会做什么」先算出来给用户看。
      *
@@ -3229,9 +3608,14 @@ export function createResourceManager({
      * 落到哪里、有没有 sha 校验，再决定是否落盘。体积是估算的最大值，
      * 不是承诺值：来源顺序会变，但不会比它更大。
      */
-    function plan({ ids = [], packs = [] } = {}) {
+    function plan({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
-        const selected = selectResources({ ids, packs });
+        const selection = resolveSelection({ ids, packs, workflows, optionalIds });
+        // 清单展示 required + optional 全部；体积与余量只算**这次真的会装**的
+        // （硬依赖 + 用户勾了的可选），否则默认不选的东西会把「要下多少」虚高。
+        const selected = selection.displayOrdered;
+        const requiredSet = new Set(selection.requiredIds);
+        const selectedSet = new Set([...selection.requiredIds, ...selection.requestedOptionalIds]);
         const root = comfyRoot();
         const entries = [];
         const gaps = [];
@@ -3260,12 +3644,18 @@ export function createResourceManager({
                 targetError = error.message;
             }
             const size = Number(resource.size) || 0;
-            totalBytes += size;
-            if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            const isSelected = selectedSet.has(resource.id);
+            if (isSelected) {
+                totalBytes += size;
+                if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            }
             entries.push({
                 id: resource.id,
                 label: resource.label || resource.id,
                 type: resource.type || "model",
+                // 分组对「这次选择」成立：硬依赖永远 required，其余才算 optional。
+                group: requiredSet.has(resource.id) ? "required" : "optional",
+                selected: isSelected,
                 target,
                 targetError,
                 size,
@@ -3291,6 +3681,7 @@ export function createResourceManager({
             });
         }
         const writableRoots = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        const disk = diskHeadroomFor(entries.filter((entry) => entry.selected));
         return {
             ok: true,
             root,
@@ -3305,22 +3696,34 @@ export function createResourceManager({
             platformGaps: gaps,
             totalBytes,
             totalLabel: totalBytes ? `${(totalBytes / 1024 ** 3).toFixed(2)} GB` : "0",
+            // 装之前的三个数字：要下多少、盘上还剩多少、差多少。
+            disk,
             shaVerified: shaCount,
             shaMissing: entries.length - shaCount,
             targets: writableRoots,
+            // 两组：required 默认全选，optional 默认不选。
+            // 界面直接渲染这两个数组，不需要自己拿 group 字段再分一次类。
+            requiredIds: entries.filter((entry) => entry.group === "required").map((entry) => entry.id),
+            optionalIds: entries.filter((entry) => entry.group === "optional").map((entry) => entry.id),
+            groups: {
+                required: entries.filter((entry) => entry.group === "required"),
+                optional: entries.filter((entry) => entry.group === "optional"),
+            },
+            workflows: workflows.map(String),
             allowOverseas: Boolean(allowOverseas?.()),
             mode: connectionMode?.() || "",
         };
     }
 
-    function install({ ids = [], packs = [] } = {}) {
+    function install({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
         // 取消仅表示不再开始新项；activeJob 必须保留到异步下载/解压/清理收尾完成。
         if (activeJob) {
             const finishing = activeJob.status === "canceled" ? "，上一任务正在取消并清理临时文件" : "";
             throw new Error(`已有安装任务在进行中（${activeJob.items.filter((item) => item.status !== "done").length} 项未完成）${finishing}，请稍候`);
         }
-        const selected = selectResources({ ids, packs });
+        const selection = resolveSelection({ ids, packs, workflows, optionalIds });
+        const selected = selection.ordered;
         const root = comfyRoot();
         const missing = [];
         const skippedGaps = [];
@@ -3352,9 +3755,36 @@ export function createResourceManager({
             }
             missing.push(resource);
         }
+        // 余量预检在**开任务之前**做完。
+        //
+        // 放在这里而不是沿用下载时的单文件检查，是因为用户点的是「一次装齐」：
+        // 逐个文件检查意味着他已经等了二十分钟、装完前三个，才在第四个上撞墙。
+        // 一次算总数、一次拒绝，并且把差额说清楚。
+        if (missing.length) {
+            const headroom = diskHeadroomFor(
+                missing.map((resource) => {
+                    let target = "";
+                    try {
+                        target = targetPath(resource, root);
+                    } catch {
+                        target = "";
+                    }
+                    return { target, size: Number(resource.size) || 0 };
+                }),
+            );
+            if (!headroom.ok) throw diskHeadroomError(headroom);
+        }
         const job = {
             id: `res_${crypto.randomBytes(6).toString("hex")}`,
             status: "running",
+            // 原始请求要留下：重启后按同一组参数重新选资源（索引可能换过版本），
+            // 比重放一份旧的依赖快照更准。
+            request: {
+                ids: [...ids].map(String),
+                packs: [...packs].map(String),
+                workflows: [...workflows].map(String),
+                optionalIds: [...optionalIds].map(String),
+            },
             message: missing.length ? "安装中" : "资源已齐全",
             createdAt: nowIso(),
             updatedAt: nowIso(),
@@ -3372,6 +3802,8 @@ export function createResourceManager({
             controllers: new Map(),
             error: "",
             // 被平台缺口挡在外面的条目：明确列出来，别让「已齐全」听起来像都装好了。
+            // 单独存一份，updateJob 会把它们与运行期发现的缺口合并成 job.platformGaps。
+            skippedPlatformGaps: skippedGaps,
             platformGaps: skippedGaps,
         };
         updateJob(job);
@@ -3445,7 +3877,7 @@ export function createResourceManager({
         }
     }
 
-    async function init() {
+    async function init({ resume = true } = {}) {
         if (!hardwareOverride) hardware = await probeHardware();
         await loadLock();
         await loadIndex();
@@ -3453,6 +3885,14 @@ export function createResourceManager({
             await pruneMainModels();
         } catch (error) {
             logger?.warn?.(`主模型覆盖范围校正失败：${error.message}`);
+        }
+        // 续跑必须在索引加载之后：恢复时要按 id 重新解析资源。
+        if (resume) {
+            try {
+                await resumePersistedJobs();
+            } catch (error) {
+                logger?.warn?.(`恢复未完成的资源安装失败：${error.message}`);
+            }
         }
         return status();
     }

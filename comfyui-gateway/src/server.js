@@ -1152,12 +1152,20 @@ export async function createGatewayApp(overrides = {}) {
   });
 
   // 只读清单：不落盘。用户先看清要下什么、多大、从哪来、落到哪，再决定。
+  // 一次选择的三种入口：资源 id / 功能包 id / 工作流 id（+ 勾选的可选资源）。
+  // 工作流入口是用户的心智单位：他看到的是「这个工作流要装什么」，不是包。
+  const resourceSelection = (body) => ({
+    ids: Array.isArray(body?.ids) ? body.ids.map(String) : [],
+    packs: Array.isArray(body?.packs) ? body.packs.map(String) : [],
+    workflows: Array.isArray(body?.workflows) ? body.workflows.map(String) : [],
+    optionalIds: Array.isArray(body?.optionalIds) ? body.optionalIds.map(String) : [],
+  });
+
   app.post("/api/resources/plan", (req, res) => {
     try {
-      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
-      const packs = Array.isArray(req.body?.packs) ? req.body.packs : [];
-      if (!ids.length && !packs.length) throw new Error("请选择要安装的资源或功能包");
-      res.json({ ok: true, plan: resources.plan({ ids, packs }) });
+      const selection = resourceSelection(req.body);
+      if (!selection.ids.length && !selection.packs.length && !selection.workflows.length) throw new Error("请选择要安装的资源、功能包或工作流");
+      res.json({ ok: true, plan: resources.plan(selection) });
     } catch (error) {
       res.status(400).json({ ok: false, error: { message: error.message } });
     }
@@ -1165,12 +1173,17 @@ export async function createGatewayApp(overrides = {}) {
 
   app.post("/api/resources/install", (req, res) => {
     try {
-      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
-      const packs = Array.isArray(req.body?.packs) ? req.body.packs : [];
-      if (!ids.length && !packs.length) throw new Error("请选择要安装的资源或功能包");
-      res.json({ ok: true, job: resources.install({ ids, packs }) });
+      const selection = resourceSelection(req.body);
+      if (!selection.ids.length && !selection.packs.length && !selection.workflows.length) throw new Error("请选择要安装的资源、功能包或工作流");
+      res.json({ ok: true, job: resources.install(selection) });
     } catch (error) {
-      res.status(400).json({ ok: false, error: { message: error.message } });
+      // 余量不足是「环境条件不满足」，不是请求写错了：409 + 结构化差额，
+      // 界面上要能直接说「还差 11.8GB」而不是把 400 当参数错误去修。
+      const status = Number(error?.status) || 400;
+      res.status(status).json({
+        ok: false,
+        error: { message: error.message, code: error?.code || undefined, disk: error?.disk || undefined },
+      });
     }
   });
 

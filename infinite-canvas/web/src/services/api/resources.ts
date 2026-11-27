@@ -199,6 +199,19 @@ export type ResourceJobItem = {
     error?: string;
     hint?: string;
     skipped?: boolean;
+    importChecked?: boolean;
+    message?: string;
+    platformGap?: { kind?: string; reason?: string };
+};
+
+export type ResourcePlatformGap = {
+    id: string;
+    label: string;
+    kind?: string;
+    reason: string;
+    hint?: string;
+    /** 跑起来之后才发现装不上、已经回滚的那批。 */
+    rolledBack?: boolean;
 };
 
 export type ResourceJob = {
@@ -212,6 +225,9 @@ export type ResourceJob = {
     total: number;
     progress: number;
     error?: string;
+    /** 任务级平台缺口：开任务时被挡掉 + 跑到一半回滚的两批合一。 */
+    platformGaps?: ResourcePlatformGap[];
+    restartRequired?: boolean;
 };
 
 async function readJson(response: Response) {
@@ -247,7 +263,76 @@ export async function setPackMainModel(packId: string, file: string): Promise<Re
     return data.status as ResourceStatus;
 }
 
-export async function installResources(input: { ids?: string[]; packs?: string[] }): Promise<ResourceJob> {
+// #8：一次选择的三种入口。工作流是用户的心智单位（「这个工作流要装什么」），
+// 包是安装单位；两者都由网关展开，界面只负责把选择传下去。
+export type ResourceSelection = {
+    ids?: string[];
+    packs?: string[];
+    workflows?: string[];
+    /** 用户勾选的可选资源；硬依赖永远由 requiredIds 决定，不在这里。 */
+    optionalIds?: string[];
+};
+
+export type ResourceDiskState = {
+    checked: boolean;
+    ok: boolean;
+    requiredBytes: number;
+    reserveBytes?: number;
+    freeBytes: number | null;
+    shortfallBytes: number;
+    factor?: number;
+    dirs?: string[];
+    message: string;
+};
+
+export type ResourcePlanEntry = {
+    id: string;
+    label: string;
+    type: string;
+    /** 对「这次选择」而言是硬依赖还是可选。 */
+    group: "required" | "optional";
+    /** 默认是否勾选：硬依赖恒 true，可选恒 false。 */
+    selected: boolean;
+    target: string;
+    targetError?: string;
+    size: number;
+    sha256?: string;
+    shaVerified?: boolean;
+    sourceCount?: number;
+    blockedReason?: string;
+    sources?: Array<{ url: string; label: string; kind: string; host: string; size: number; sha256: string }>;
+};
+
+export type ResourcePlan = {
+    ok: boolean;
+    root: string;
+    entries: ResourcePlanEntry[];
+    platformGaps: Array<{ id: string; label: string; reason: string }>;
+    totalBytes: number;
+    totalLabel: string;
+    disk: ResourceDiskState;
+    requiredIds: string[];
+    optionalIds: string[];
+    groups: { required: ResourcePlanEntry[]; optional: ResourcePlanEntry[] };
+    workflows: string[];
+    shaVerified: number;
+    shaMissing: number;
+    allowOverseas: boolean;
+    mode: string;
+};
+
+export async function fetchResourcePlan(input: ResourceSelection): Promise<ResourcePlan> {
+    const response = await gatewayFetch(`${gatewayRoot}/api/resources/plan`, {
+        method: "POST",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+    });
+    const data = await readJson(response);
+    if (!response.ok || data.ok === false) throw new Error(errorMessage(data, `计算安装清单失败（HTTP ${response.status}）`));
+    return data.plan as ResourcePlan;
+}
+
+export async function installResources(input: ResourceSelection): Promise<ResourceJob> {
     const response = await gatewayFetch(`${gatewayRoot}/api/resources/install`, {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
