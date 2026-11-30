@@ -261,6 +261,29 @@ export async function release({
         logger(`Windows 补丁：${windowsPatch}（${fmtBytes(fs.statSync(windowsPatch).size)}）`);
     }
 
+    // mac 补丁要在**打包之前**做：`.app` 的 payload 里带着一份 update-mac.json，
+    // 打包时拷的是磁盘上那一份。先填清单再打包，包内那份才带着真实的 patch
+    // sha256/体积；反过来（先打包再填清单）包里会留下一串 0 —— 那种值对客户端
+    // 毫无用处，还会让人误以为「清单没填」。
+    //
+    // dmg 的 sha256 必然是占位：dmg 装着 .app，它自己的哈希没法写进自己的内容里。
+    // 那条补丁路径本来也走不到：`update/apply` 一定先 `checkForUpdate({fetchRemote:true})`，
+    // 用的是线上清单，不会读包内这份快照。
+    let macManifestResult = null;
+    if (withPatch) {
+        const macArgs = [
+            buildPatch,
+            "--root", state.root,
+            "--out", macPatch,
+            "--write-mac-manifest",
+            "--patch-base", assetBase,
+            "--patch-name", `patch-mac-${version}.zip`,
+        ];
+        const stdout = run("打 mac 代码补丁并填 update-mac.json", process.execPath, macArgs, { cwd: state.root });
+        macManifestResult = lastJsonObject(stdout);
+        logger(`mac 补丁：${macPatch}（${fmtBytes(fs.statSync(macPatch).size)}）`);
+    }
+
     let macResult = { appPath: "", appSizeBytes: 0, dmgPath: "", dmgSizeBytes: 0, node: null };
     if (withMacApp) {
         if (process.platform !== "darwin") {
@@ -292,22 +315,18 @@ export async function release({
         }
     }
 
-    // mac 补丁顺手填 update-mac.json：sha256/体积就是这次刚打的包，不给人抄的机会。
-    // 资产名与 Windows 补丁分开 —— GitHub Release 的资产是平铺的，同名会撞。
-    let macManifestResult = null;
-    if (withPatch) {
-        const macArgs = [
-            buildPatch,
-            "--root", state.root,
-            "--out", macPatch,
-            "--write-mac-manifest",
-            "--patch-base", assetBase,
-            "--patch-name", `patch-mac-${version}.zip`,
-        ];
-        if (macResult.dmgPath) macArgs.push("--dmg", macResult.dmgPath, "--dmg-base", assetBase);
-        const stdout = run("打 mac 代码补丁并填 update-mac.json", process.execPath, macArgs, { cwd: state.root });
-        macManifestResult = lastJsonObject(stdout);
-        logger(`mac 补丁：${macPatch}（${fmtBytes(fs.statSync(macPatch).size)}）`);
+    // dmg 只能打包完才知道自己的哈希，所以清单里补这一条必须放在最后，
+    // 而且只改 dmg 一块（patch 那块已经在打包前写好了）。
+    if (macResult.dmgPath) {
+        const macPath = path.join(state.root, "update-mac.json");
+        const current = readJson(macPath);
+        const dmgBytes = fs.readFileSync(macResult.dmgPath);
+        current.dmg = {
+            url: `${assetBase}/${encodeURIComponent(path.basename(macResult.dmgPath))}`,
+            sha256: crypto.createHash("sha256").update(dmgBytes).digest("hex"),
+            size: dmgBytes.length,
+        };
+        await fsp.writeFile(macPath, `${JSON.stringify(current, null, 2)}\n`, "utf8");
     }
 
     // 复核：Windows 冻结字段没动、清单里的哈希与真实字节一致。
@@ -343,7 +362,6 @@ export async function release({
             macDmg: macResult.dmgPath ? { path: macResult.dmgPath, size: macResult.dmgSizeBytes } : null,
         },
         node: macResult.node || null,
-        patchBytesIdentical: withPatch ? fs.readFileSync(windowsPatch).equals(fs.readFileSync(macPatch)) : null,
         commands,
         windowsPatchResult: windowsResult,
         macManifestResult,
@@ -405,7 +423,6 @@ async function main() {
         assetBase: result.assetBase,
         artifacts: result.artifacts,
         node: result.node,
-        patchBytesIdentical: result.patchBytesIdentical,
         commands: result.commands,
     };
     // 最后一段给人看：产物一览 + 待执行命令。
