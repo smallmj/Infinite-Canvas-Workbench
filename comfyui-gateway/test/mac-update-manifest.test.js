@@ -82,3 +82,48 @@ test("an explicit UPDATE_MANIFEST_PATH still wins over the platform default", ()
         fs.rmSync(base, { recursive: true, force: true });
     }
 });
+
+// 清单分两份，但「问网络要哪一份」原来只有一份写死的地址：`updateManifestUrl`
+// 永远是仓库根的 update.json（Windows 的）。于是 mac 的 .app 虽然本地读
+// update-mac.json，一旦带 fetch 检查更新，拿回来的仍是 Windows 清单 ——
+// 它里面的 patch.url 指向 Windows 补丁。两份补丁今天内容恰好相同，所以看着没事，
+// 一旦哪天不一样（比如 mac 多带一个文件），mac 客户端就会下载并应用错的那一份。
+//
+// 这里钉的是「远端清单地址也按平台分叉」：.app 要 update-mac.json，
+// 源码树与 Windows 仍然只能是 update.json（唯一回归基线，地址一个字都不许变）。
+test("the remote manifest url follows the platform manifest, not always update.json", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "icw-mac-manifest-url-"));
+    try {
+        const { payload } = bundleRoot(base);
+        const mac = loadConfig({ appRoot: payload, dataDir: path.join(base, "d"), platform: "darwin" });
+        assert.match(mac.updateManifestUrl, /\/main\/update-mac\.json$/);
+        // GitHub 兜底也只给同平台的清单：拿一份 Windows 清单来兜底等于兜错了。
+        assert.equal(/\/main\/update\.json$/.test(mac.updateManifestUrlBackup), false);
+
+        const root = checkout(base);
+        const win = loadConfig({ appRoot: root, dataDir: path.join(base, "w"), platform: "win32" });
+        // Windows 基线：主源与兜底源一个字都不能变。
+        assert.equal(win.updateManifestUrl, "https://raw.githubusercontent.com/smallmj/Infinite-Canvas-Workbench/main/update.json");
+        assert.match(win.updateManifestUrlBackup, /modelscope\.cn\/.*\/master\/update\.json$/);
+        const dev = loadConfig({ appRoot: root, dataDir: path.join(base, "s"), platform: "darwin" });
+        assert.match(dev.updateManifestUrl, /\/main\/update\.json$/);
+    } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test("an explicit UPDATE_MANIFEST_URL still wins on both platforms", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "icw-mac-manifest-url-explicit-"));
+    try {
+        const { payload } = bundleRoot(base);
+        const config = loadConfig({
+            appRoot: payload,
+            dataDir: path.join(base, "d"),
+            platform: "darwin",
+            updateManifestUrl: "https://example.test/custom.json",
+        });
+        assert.equal(config.updateManifestUrl, "https://example.test/custom.json");
+    } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+    }
+});

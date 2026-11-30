@@ -1,6 +1,21 @@
 # CHANGELOG
 
-## Unreleased
+## v0.26.0 - 2026-11-30
+
++ [新增] mac 平台层 `launcher/platform/`（win32 / posix 双实现）：把「怎么在这个平台上做同一件事」从 `start.mjs` 收口成一层——端口反查监听 PID、结束进程树、打开浏览器、解压、硬件探测，以及 ComfyUI 的安装布局。Windows 实现是 v0.25.x 现有行为的逐字等价搬移（`netstat -ano`、`taskkill /T /F`、`cmd /c start`、15 个 `python.exe` 候选），mac 实现是 `lsof -t` / 进程组信号 / `open` / `sysctl hw.memsize` / venv 的 `bin/python3`。返回值里同一件事在两个平台长出同一张形状，上层只 import `platform/index.mjs` 一个入口。
++ [新增] mac 上识别并拉起本机执行端：解释器候选补上 venv 的 `bin/python3` 与 `bin/python`（原来 15 个候选全是 `python.exe`），启动计划支持「用 `bin/python3` 跑 `main.py`」——这是 mac 上唯一的形态；安装发现增加 `~/ComfyUI-Installs/*`（不写死实例名，靠目录内容判定）、`~/Applications/ComfyUI`、`~/Library/Application Support/ComfyUI`；mac 上不做「扫整个盘符」——那是 `/`，既慢又会撞系统目录。mac 上不启动 Desktop 的 GUI。
++ [调整] mac 的系统面板显示统一内存而不是空的显存读数：mac 没有 `nvidia-smi`，也没有「显存」——Apple Silicon 是一块与 CPU 共享的统一内存。新增 `unifiedMemoryGpu()` 把 `hw.memsize` 折算进前端已经消费的 `memoryUsedMb` / `memoryTotalMb`（字段名一个不改），`utilization` / `temperature` 没有独立读数口径就保持 0、不编造读数，读不到容量时返回空数组而不是一张 0/0 的假显卡。已用内存按 Activity Monitor 口径取 `vm_stat` 的 active + wired + compressed——原来用 `os.freemem()` 反推会得到「24GB 机器已用 23.9GB」这种假读数。
++ [修复] 端口被别的程序占着时不再去用那个端口：`pickFreePort` 原来只看「有没有 ComfyUI 响应」，占着当然也没响应，于是启动器会用这个端口、ComfyUI 起不来。现在先问平台层「谁在监听」，被占就跳过并写明占用者 PID，**绝不尝试结束它**。
++ [修复] 按进程组杀灭补上行为级用例：真的 detached spawn 一个父进程 + 孙进程，断言整组被带走；再补反例证明非 detached 的目标只按单进程杀，不会把调用方自己所在的进程组一起打掉。接管来的进程只在 ppid 树上找它自己的子孙，绝不对 `-pid` 发信号。
++ [修复] 画布批量删除图片后节点不再留下空壳/破图：v0.25.0 把 `removeBatchImage` 从 `canvas-node-factory` 挪进 `project.tsx` 的 React 回调后，只更新了 `images` / `count` / `primaryImageId`，没同步顶层 `content` / `storageKey` / 尺寸 / `bytes` / `mimeType`。而节点判「有图」读的正是顶层 `content`、取封面读 `primaryImageId`，于是删掉最后一张后节点仍被当作有图、且继续指向一个已删除的媒体。现在状态计算回到纯函数 `removeBatchImage(metadata, imageId)`，列表层与顶层封面字段同源，封面一律从幸存下来的主图记录重新取；没有幸存者时六个字段一并清空。顺带治好「`primaryImageId` 指向已不存在记录」的陈旧封面。
++ [修复] 连接模式留空不再被当成非法值：校验改为看用户这次**显式**给了什么，而不是 `normalizeConnection` 归一化后的结果——归一化会把不认识的模式一起抹成空串，抹完就分不出「没选」和「选错了」。空值放行（推断交给能力矩阵），非空非法值仍然 400 且错误码不变。
++ [修复] 模型文件名的路径分隔符归一（mac 外壳连 Windows 执行端）：Windows 执行端上报的模型路径带反斜杠，mac 外壳按 `/` 比对自然匹配不上，整张资源卡的「已安装」都判成缺。归一后再比对，两端跨平台互连时不再误报。
++ [修复] 恢复 Qwen 2.1 元素移除（`image-qwen21v2-remove`）：该变体用 `LayerUtility: ColorImage` 造纯色蒙版底板，而这个节点属于一个没随包的图层类自定义节点包，网关因此把整个元素移除模式报成「缺节点 `LayerUtility: ColorImage`」不可用。改用 ComfyUI 自带的 `EmptyImage`（同样能出指定尺寸的纯色图）并把它期望的整数色值换过去。
++ [修复] MOSS 默认底模指向已不再分发的权重：`image-moss-image` 的默认值仍是 `moss_image_sft_bf16`，而 `baseModels` 只列了 int8 变体，于是默认选中一个装不上的模型。改为 `moss_image_sft_int8_convrot`。
++ [修复] 旧 H3「无VDN」工作流 id 不再永远停在「模型名未匹配」：`video-h3-t2v-novdn` / `video-h3-frames-novdn` 是已退休的历史 id，资源卡仍会渲染它们（`index.json` 的 `pack.workflows`），但注册表里没有对应条目，`workflowStatus()` 于是返回一个永久的「检查中」状态。现在注册为 `video-h3-ref2va-novdn` 的 hidden 重复条目（同一个工作流文件），可用性照常计算，`/v1/models` 的筛选照常把它们挡在选择器外，历史提交仍由 `legacyH3Model` 重映射。
++ [修复] 导入工作流的 `source.path` 不再写死本机绝对路径：`image-minimax-h3-image-edit` / `-t2i` 两条的 `source.path` 原本是 `D:\ComfyUI-Local-Infinite-Canvas\...`，换台机器就指向一个不存在的文件。改为仓库相对路径。
++ [修复] 局域网 / 远端绑定时产物 URL 不再变成 `http://0.0.0.0:8190/...`：`gatewayHost` 是非回环绑定地址（如 `0.0.0.0`）时，网关据监听地址推导 `publicBaseUrl`，而 `0.0.0.0` 是个绑定目标、不是可访问端点，于是任务写出的每个产物 URL 都不可达（视频在画布上播不出来、插帧/超分报「参考视频必须是公开 URL」）。启动器已经持有正确值 `gatewayPublicHost` 但没转发，现在转发给网关的 `PUBLIC_BASE_URL`。
++ [新增] 动漫角色直出（`image-sdxl-character`）：danbooru 标签体系底模（Illustrious / NoobAI 系）的文生图入口，提示词里写角色标签即可，不需要下载角色 LoRA；LoRA 过滤按 `Illustrious|NoobAI|ILXL|anime` 收窄。
 
 + [新增] 工作流声明补全第二轮：41 个工作流里 38 条带上 `minMemoryGb`，此前这个字段一条都没有，所以「内存不够」这条平台缺口永远不触发。数字全部从资源清单派生（`scripts/derive-platform-declarations.mjs`，可重跑）：取该工作流**最轻一套配置**的权重之和 × 0.35 再向上取整到 GiB。系数不是随手挑的 —— 资源清单里每个功能包都登记了 `requirements.vramFloorGb`，派生值不得高于它，否则会在产品自己说「支持」的显卡上误报「装了也跑不了」；全量驻留口径（×1.15）会让 H3 得到 65 GiB 而清单写着 24，那是错的。权重不在清单里的三条（sdxl 底模、ph3 的 w4a8 三件套）**不给**声明：没有可追溯的 size，硬给一个数就是编造，它们的不可用本来就由资源缺口表达。
 + [修复] `video-h3-fast` 此前漏标 `requiresBackend`：它的工作流文件 `h3-fast-draft.json` 被 `.gitignore` 排除（本地实验，不进发布），所以「文件里找不到 CUDA 节点」一直被读成「不需要 CUDA」。可它依赖的 `FastH3OptimizedLoader` 在随包实现里无条件要求 CUDA（`comfystreamerh3/nodes.py` 的 `check_cuda_backend` 在 `torch.cuda` 不可用时直接 `raise RuntimeError("CUDA GPU required")`）。证据因此补成第二类：**节点实现本身**的硬门槛，新增用例会去随包源码里逐字核对，守住 #16 那条「白名单不许自证」。

@@ -23,6 +23,20 @@ function appName(root = defaultAppRoot) {
   return "Infinite Canvas Workbench";
 }
 
+// 平台清单文件名：与 updateManifestPath 的默认值同一个来源，一处判定两处用。
+const UPDATE_MANIFEST_NAMES = { windows: "update.json", mac: "update-mac.json" };
+
+function releaseManifestUrl(name) {
+    return `https://raw.githubusercontent.com/smallmj/Infinite-Canvas-Workbench/main/${name}`;
+}
+
+// 兜底源：Windows 仍是魔搭（存量客户端一直在用它），mac 没有存量客户端，
+// 只在 GitHub 不可达时退到同一平台的 GitHub 备份路径。
+function releaseManifestUrlBackup(name) {
+    if (name === UPDATE_MANIFEST_NAMES.mac) return releaseManifestUrl(name);
+    return "https://www.modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/update.json";
+}
+
 function readVersion(root) {
   try {
     return fs.readFileSync(path.join(root, "VERSION"), "utf8").trim() || "0.0.0";
@@ -55,6 +69,8 @@ export function loadConfig(overrides = {}) {
   const appRoot = path.resolve(overrides.appRoot ?? process.env.ICW_APP_ROOT ?? defaultAppRoot);
   const platform = String(overrides.platform ?? process.platform);
   const layout = macLayout({ appRoot, platform });
+  // .app 用 mac 清单，源码树与 Windows 用 Windows 清单。
+  const defaultUpdateManifestName = layout.inBundle ? UPDATE_MANIFEST_NAMES.mac : UPDATE_MANIFEST_NAMES.windows;
   const port = num(overrides.port ?? process.env.PORT, 8190);
   const host = overrides.host ?? process.env.HOST ?? "127.0.0.1";
   const allowRemote = overrides.allowRemote === undefined
@@ -122,7 +138,7 @@ export function loadConfig(overrides = {}) {
     updateManifestPath: path.resolve(
       overrides.updateManifestPath ??
         process.env.UPDATE_MANIFEST_PATH ??
-        path.join(appRoot, layout.inBundle ? "update-mac.json" : "update.json"),
+        path.join(appRoot, defaultUpdateManifestName),
     ),
     platform,
     macAppBundle: layout.inBundle,
@@ -132,8 +148,11 @@ export function loadConfig(overrides = {}) {
     macUpdateCacheRoot: String(
       overrides.macUpdateCacheRoot ?? process.env.ICW_UPDATE_CACHE_DIR ?? path.join(os.homedir(), "Library", "Caches", appName(), "update"),
     ),
-    updateManifestUrl: String(overrides.updateManifestUrl ?? process.env.UPDATE_MANIFEST_URL ?? "https://raw.githubusercontent.com/smallmj/Infinite-Canvas-Workbench/main/update.json").trim(),
-    updateManifestUrlBackup: String(overrides.updateManifestUrlBackup ?? process.env.UPDATE_MANIFEST_URL_BACKUP ?? "https://www.modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/update.json").trim(),
+    // 远端清单地址必须与本地那份同名：.app 读 update-mac.json，就只该去问
+    // update-mac.json。两份补丁今天的字节一样，但那是巧合 —— 哪天不一样，
+    // mac 客户端会下载并应用一份 Windows 补丁。Windows 与源码树原样不动。
+    updateManifestUrl: String(overrides.updateManifestUrl ?? process.env.UPDATE_MANIFEST_URL ?? releaseManifestUrl(defaultUpdateManifestName)).trim(),
+    updateManifestUrlBackup: String(overrides.updateManifestUrlBackup ?? process.env.UPDATE_MANIFEST_URL_BACKUP ?? releaseManifestUrlBackup(defaultUpdateManifestName)).trim(),
     updateRemote: String(overrides.updateRemote ?? process.env.UPDATE_REMOTE ?? "origin").trim(),
     updateBranch: String(overrides.updateBranch ?? process.env.UPDATE_BRANCH ?? "main").trim(),
     updateFetchTimeoutMs: num(overrides.updateFetchTimeoutMs ?? process.env.UPDATE_FETCH_TIMEOUT_MS, 30000),

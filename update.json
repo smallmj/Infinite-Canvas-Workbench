@@ -1,16 +1,16 @@
 {
-  "version": "v0.25.3",
-  "publishedAt": "2026-11-18",
-  "notes": "v0.25.3：写歌新增快速（INT8）与质量（BF16）两档，默认快速并可按卡记忆；新增 oldx Qwen 2.1 人物替换 LoRA 资源卡（魔搭自托管）。",
+  "version": "v0.26.0",
+  "publishedAt": "2026-11-30",
+  "notes": "v0.26.0：mac 版首次发布（.app / .dmg，内置运行时，可直接双击）；mac 与 Windows 共用同一套画布与网关。这一版起工作流可用性分「缺资源」与「这台机器跑不了」两类，mac 上能一眼看出哪些工作流跑不了；设置里新增 ComfyUI 连接方式（远端 / 接管本机 / 由工作台托管）；资源安装支持一键装齐、断点续跑、默认只走国内源；新增「去背景」与「动漫角色直出」。Windows 以代码补丁升级，使用方式与上一版一致。",
   "repository": "https://github.com/smallmj/Infinite-Canvas-Workbench",
   "downloadUrl": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/patches/update-bridge.zip",
   "mirrors": {
     "modelscope": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas"
   },
   "patch": {
-    "url": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/patches/v0.25.3.zip",
-    "sha256": "5a96de27497f9a5213f0bd80461b9337e1e41fec50045e157ba4a479feab4b07",
-    "size": 210547524
+    "url": "https://github.com/smallmj/Infinite-Canvas-Workbench/releases/download/v0.26.0/v0.26.0.zip",
+    "sha256": "270ad878b494cb7c4164bee8780a0ec1b8fb682250aeb9ea17b5e25770eab525",
+    "size": 103791918
   },
   "bridge": {
     "url": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/patches/update-bridge.zip",

@@ -40,7 +40,15 @@ if (!jsText.includes(version)) {
 const out = path.resolve(arg("out", path.join("patches", `${version}.zip`)));
 const writeManifest = args.includes("--write-manifest");
 const deleteFile = arg("delete", "");
-const patchBase = arg("base", "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master");
+// 下载地址的默认前缀。v0.26.0 起只发 GitHub，所以默认值就是 GitHub Release 的资产目录：
+// `<repo>/releases/download/<tag>`。写死的魔搭前缀会让清单指向一个不再更新的目录。
+// 发行仓地址与清单里的 `repository` 保持同一个来源，避免两处各写一遍再分叉。
+const repository = arg("repository", "https://github.com/smallmj/Infinite-Canvas-Workbench").replace(/\/+$/, "");
+const patchBase = arg("base", `${repository}/releases/download/${version}`);
+// 本地路径（--out）与「发布到 Release 上的资产名」是两件事：本地按平台分目录，
+// 资产名则必须全局唯一。默认值保持老行为（就是版本号），需要时用 --patch-name 覆盖。
+const assetName = arg("patch-name", `${version}.zip`).replace(/^\/+/, "");
+const macAssetName = arg("patch-name", `${version}.zip`).replace(/^\/+/, "");
 
 const INCLUDE = [
     "VERSION",
@@ -230,8 +238,10 @@ if (writeManifest) {
     manifest.version = version;
     const now = new Date();
     manifest.publishedAt = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    // 资产名默认沿用版本号；给了 --patch-name 就用它。两个补丁都上传到同一个
+    // Release，而 GitHub 的资产名是平铺的 —— 同名会互相覆盖。
     manifest.patch = {
-        url: `${patchBase}/patches/${version}.zip`,
+        url: `${patchBase}/${assetName}`,
         sha256,
         size: bytes,
     };
@@ -249,14 +259,15 @@ if (writeMacManifest) {
     const macPath = path.join(root, "update-mac.json");
     const before = fs.existsSync(path.join(root, "update.json")) ? fs.readFileSync(path.join(root, "update.json")) : null;
     const current = JSON.parse(fs.readFileSync(macPath, "utf8"));
-    const patchBaseUrl = arg("patch-base", "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/patches/mac");
+    // 默认与 Windows 补丁同一个 GitHub Release 资产目录：只发 GitHub，不再有魔搭。
+    const patchBaseUrl = arg("patch-base", patchBase).replace(/\/+$/, "");
     const dmgFile = arg("dmg", "");
     const now = new Date();
     macManifest = {
         ...current,
         version,
         publishedAt: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`,
-        patch: { url: `${patchBaseUrl}/${version}.zip`, sha256, size: bytes },
+        patch: { url: `${patchBaseUrl}/${macAssetName}`, sha256, size: bytes },
     };
     if (dmgFile) {
         const resolvedDmg = path.resolve(dmgFile);
