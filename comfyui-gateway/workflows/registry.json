@@ -305,7 +305,8 @@
           "z_image_turbo_int8_convrot.safetensors": "int8"
         }
       },
-      "label": "Z-Image Turbo"
+      "label": "Z-Image Turbo",
+      "minMemoryGb": 7
     },
     {
       "id": "video-h3-ref2va",
@@ -556,7 +557,8 @@
           "default": 1
         }
       ],
-      "label": "H3（VDN）"
+      "label": "H3（VDN）",
+      "minMemoryGb": 20
     },
     {
       "id": "video-h3-ref2va-novdn",
@@ -807,7 +809,8 @@
           "default": 1
         }
       ],
-      "label": "H3（无VDN）"
+      "label": "H3（无VDN）",
+      "minMemoryGb": 19
     },
     {
       "name": "video-h3-t2v-novdn",
@@ -819,7 +822,8 @@
       "bindings": {},
       "defaults": {},
       "label": "H3 文生视频（无VDN·旧ID兼容）",
-      "id": "video-h3-t2v-novdn"
+      "id": "video-h3-t2v-novdn",
+      "minMemoryGb": 19
     },
     {
       "name": "video-h3-frames-novdn",
@@ -831,7 +835,8 @@
       "bindings": {},
       "defaults": {},
       "label": "H3 首尾帧（无VDN·旧ID兼容）",
-      "id": "video-h3-frames-novdn"
+      "id": "video-h3-frames-novdn",
+      "minMemoryGb": 19
     },
     {
       "id": "video-esrgan_2x",
@@ -848,7 +853,8 @@
       "source": {
         "kind": "comfyui",
         "name": "ESRGAN_2x放大.json"
-      }
+      },
+      "minMemoryGb": 1
     },
     {
       "id": "video-seedvr2-upscale",
@@ -914,7 +920,8 @@
           "default": 42
         }
       ],
-      "label": "SeedVR2 视频超分"
+      "label": "SeedVR2 视频超分",
+      "minMemoryGb": 2
     },
     {
       "id": "image-krea2-aesthetics",
@@ -1021,7 +1028,8 @@
         }
       },
       "label": "Krea2 Aesthetics",
-      "hidden": true
+      "hidden": true,
+      "minMemoryGb": 2
     },
     {
       "id": "image-seedvr2-upscale",
@@ -1121,7 +1129,8 @@
             "none"
           ]
         }
-      ]
+      ],
+      "minMemoryGb": 3
     },
     {
       "id": "image-esrgan-upscale",
@@ -1156,7 +1165,8 @@
           "default": "RealESRGAN_x2plus.pth",
           "description": "2x/4x 由模型决定；4x 输出尺寸较大。"
         }
-      ]
+      ],
+      "minMemoryGb": 1
     },
     {
       "id": "image-qwen21",
@@ -1409,7 +1419,8 @@
           }
         }
       },
-      "backgroundPrompt": "qwen-rgba"
+      "backgroundPrompt": "qwen-rgba",
+      "minMemoryGb": 6
     },
     {
       "id": "image-moss-image",
@@ -1661,7 +1672,8 @@
             "label": "PornMaster MIX V2"
           }
         ]
-      }
+      },
+      "minMemoryGb": 6
     },
     {
       "id": "image-moss-sft-8step",
@@ -1814,7 +1826,8 @@
       "importedAt": "2026-10-24T17:47:25.566Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 7
     },
     {
       "id": "image-moss-sft-50step",
@@ -2033,7 +2046,8 @@
       "importedAt": "2026-10-24T17:47:25.582Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 7
     },
     {
       "id": "image-qwen21-angle",
@@ -2233,7 +2247,8 @@
             }
           }
         }
-      }
+      },
+      "minMemoryGb": 6
     },
     {
       "id": "image-krea2-four-view",
@@ -2316,7 +2331,8 @@
           "step": 0.5,
           "default": 1
         }
-      ]
+      ],
+      "minMemoryGb": 7
     },
     {
       "id": "video-h3-character-swap",
@@ -2511,7 +2527,8 @@
       ],
       "label": "H3 角色替换（Character Swap 1.5）",
       "minMedia": 1,
-      "hidden": false
+      "hidden": false,
+      "minMemoryGb": 20
     },
     {
       "id": "video-h3-viggle-swap",
@@ -2636,7 +2653,8 @@
       },
       "label": "H3 角色替换（Viggle Remake）",
       "minMedia": 2,
-      "hidden": false
+      "hidden": false,
+      "minMemoryGb": 18
     },
     {
       "id": "image-moss-sft-int8-8step",
@@ -2789,7 +2807,8 @@
       "importedAt": "2026-10-26T14:43:20.377Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 6
     },
     {
       "id": "image-moss-sft-int8-50step",
@@ -3007,7 +3026,8 @@
       },
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 6
     },
     {
       "id": "image-krea2-turbo",
@@ -3156,7 +3176,8 @@
           "krea2_raw_fp8_scaled.safetensors": "raw",
           "SinoXvision_Krea2_Aesthetics_fp8_scale.safetensors": "aesthetics"
         }
-      }
+      },
+      "minMemoryGb": 7
     },
     {
       "id": "video-h3-fast",
@@ -3267,7 +3288,8 @@
           "description": "留空则每次随机"
         }
       ],
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 3
     },
     {
       "id": "image-idol-3d",
@@ -3353,7 +3375,8 @@
       "defaults": {},
       "presets": {},
       "parameters": [],
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 2
     },
     {
       "id": "image-moge-scene",
@@ -3409,7 +3432,8 @@
       "defaults": {},
       "presets": {},
       "parameters": [],
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 1
     },
     {
       "id": "video-image-ph3-image-edit",
@@ -3498,7 +3522,8 @@
       "importedAt": "2026-11-06T16:12:47.484Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 17
     },
     {
       "id": "video-h3-pika-flex-b",
@@ -3547,7 +3572,8 @@
       "importedAt": "2026-11-06T16:12:47.518Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 17
     },
     {
       "id": "video-image-idol-3d",
@@ -3594,7 +3620,8 @@
       "source": {
         "kind": "json"
       },
-      "hidden": true
+      "hidden": true,
+      "minMemoryGb": 2
     },
     {
       "id": "video-relayvsr-2x",
@@ -3655,7 +3682,8 @@
       "importedAt": "2026-11-07T14:17:27.175Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 2
     },
     {
       "id": "image-h3image",
@@ -3823,7 +3851,8 @@
       "importedAt": "2026-11-11T00:00:00.000Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 17
     },
     {
       "id": "image-ph3image",
@@ -4216,7 +4245,8 @@
         }
       ],
       "label": "H3（HyperFlow 6+2）",
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 17
     },
     {
       "id": "image-moss-sft-12step",
@@ -4279,7 +4309,8 @@
       "importedAt": "2026-11-12T18:55:24.468Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 7
     },
     {
       "id": "image-moss-sft-int8-12step",
@@ -4342,7 +4373,8 @@
       "importedAt": "2026-11-12T18:55:24.492Z",
       "source": {
         "kind": "json"
-      }
+      },
+      "minMemoryGb": 6
     },
     {
       "id": "image-scene3d-pano",
@@ -4378,7 +4410,8 @@
       "defaults": {},
       "presets": {},
       "parameters": [],
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 17
     },
     {
       "id": "image-scene3d-seam",
@@ -4415,7 +4448,8 @@
       "defaults": {},
       "presets": {},
       "parameters": [],
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 6
     },
     {
       "id": "image-scene-3d",
@@ -4451,7 +4485,8 @@
       "defaults": {},
       "presets": {},
       "parameters": [],
-      "lora": null
+      "lora": null,
+      "minMemoryGb": 22
     },
     {
       "id": "video-image-minimax-h3-image-edit",
@@ -4504,7 +4539,8 @@
       "source": {
         "kind": "path",
         "path": "comfyui-gateway/workflows/image-minimax-h3-image-edit.json"
-      }
+      },
+      "minMemoryGb": 8
     },
     {
       "id": "video-image-minimax-h3-image-t2i",
@@ -4557,7 +4593,8 @@
       "source": {
         "kind": "path",
         "path": "comfyui-gateway/workflows/image-minimax-h3-image-t2i.json"
-      }
+      },
+      "minMemoryGb": 8
     },
     {
       "id": "image-remove-bg",
@@ -4596,7 +4633,8 @@
       "importedAt": "2026-11-23T15:10:00.000Z",
       "source": {
         "kind": "local"
-      }
+      },
+      "minMemoryGb": 1
     }
   ]
 }
