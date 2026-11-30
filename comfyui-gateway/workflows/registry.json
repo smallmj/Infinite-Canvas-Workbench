@@ -3289,7 +3289,8 @@
         }
       ],
       "lora": null,
-      "minMemoryGb": 3
+      "minMemoryGb": 3,
+      "requiresBackend": "cuda"
     },
     {
       "id": "image-idol-3d",
