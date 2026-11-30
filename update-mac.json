@@ -1,18 +1,15 @@
 {
-  "version": "v0.25.3",
-  "publishedAt": "2026-11-18",
-  "notes": "v0.25.3（macOS 首发）。mac 端原地更新：只替换 .app 内的程序文件，数据目录与执行端资源一律不动。",
+  "version": "v0.26.0",
+  "publishedAt": "2026-11-30",
+  "notes": "v0.26.0（macOS 首发）。mac 端原地更新：只替换 .app 内的程序文件，数据目录与执行端资源一律不动。",
   "repository": "https://github.com/smallmj/Infinite-Canvas-Workbench",
-  "mirrors": {
-    "modelscope": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas"
-  },
   "patch": {
-    "url": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/patches/mac/v0.25.3.zip",
+    "url": "https://github.com/smallmj/Infinite-Canvas-Workbench/releases/download/v0.26.0/patch-mac-v0.26.0.zip",
     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "size": 0
   },
   "dmg": {
-    "url": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/mac/Infinite%20Canvas%20Workbench-v0.25.3-arm64.dmg",
+    "url": "https://github.com/smallmj/Infinite-Canvas-Workbench/releases/download/v0.26.0/Infinite%20Canvas%20Workbench-v0.26.0-arm64.dmg",
     "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
     "size": 0
   }
