@@ -2,6 +2,9 @@
 
 ## Unreleased
 
++ [新增] 工作流声明补全第二轮：41 个工作流里 38 条带上 `minMemoryGb`，此前这个字段一条都没有，所以「内存不够」这条平台缺口永远不触发。数字全部从资源清单派生（`scripts/derive-platform-declarations.mjs`，可重跑）：取该工作流**最轻一套配置**的权重之和 × 0.35 再向上取整到 GiB。系数不是随手挑的 —— 资源清单里每个功能包都登记了 `requirements.vramFloorGb`，派生值不得高于它，否则会在产品自己说「支持」的显卡上误报「装了也跑不了」；全量驻留口径（×1.15）会让 H3 得到 65 GiB 而清单写着 24，那是错的。权重不在清单里的三条（sdxl 底模、ph3 的 w4a8 三件套）**不给**声明：没有可追溯的 size，硬给一个数就是编造，它们的不可用本来就由资源缺口表达。
++ [修复] `video-h3-fast` 此前漏标 `requiresBackend`：它的工作流文件 `h3-fast-draft.json` 被 `.gitignore` 排除（本地实验，不进发布），所以「文件里找不到 CUDA 节点」一直被读成「不需要 CUDA」。可它依赖的 `FastH3OptimizedLoader` 在随包实现里无条件要求 CUDA（`comfystreamerh3/nodes.py` 的 `check_cuda_backend` 在 `torch.cuda` 不可用时直接 `raise RuntimeError("CUDA GPU required")`）。证据因此补成第二类：**节点实现本身**的硬门槛，新增用例会去随包源码里逐字核对，守住 #16 那条「白名单不许自证」。
++ [新增] 「权重变体声明」这条不做新字段：ADR 0002 要的「一组权重 + 一组节点参数覆盖」今天就能由 `baseModels.variants[].file` + `[].params` 表达（`decorateEntry` 把两者一起写进 `baseModelParams`，`runner` 用它覆盖绑定默认值）。`registry.json` 的 `variants` 已经表示「功能分支」，再拿它表达换权重是一词二义；新增字段还要判定逻辑写分支，而这一轮明确不许动判定。改为把该能力钉成契约用例（成组切换、合并顺序、五条带可替换底模的工作流形状一致）。
 + [新增] **mac 端原地更新**：`.app` 里点更新，只替换包内的程序文件（payload），替换完自动重新拉起，不用重下整个包。正在运行的代码就在被替换的目录里，所以分三段：网关只做「下载 → sha256 校验 → 解压到 `~/Library/Caches/<App>/update`」然后返回（此刻包一个字节都没变）；一个 detached helper 等旧进程松开 `.app` 后再逐文件备份覆盖；无论成功还是回滚都用 `open -a` 重新拉起。同一个 `update-mac.json` 与 Windows 的 `update.json` 版本号一致，但各管各的下载地址；Windows 清单的字段一个都没改。
 + [新增] `update-mac.json`：mac 自己的更新清单（`version / publishedAt / notes / repository / mirrors / patch / dmg`）。补丁与 dmg 共用 `--patch-base` 一个目录；发版时用 `tools/build-patch.mjs --write-mac-manifest --dmg <file>` 一次填好 sha256 与体积，并自检 `update.json` 没被动过——避免人手抄哈希抄错，也避免顺手改到 Windows 基线。
 + [修复] mac 更新失败时的回滚覆盖到 Info.plist：以前只回滚程序文件，包内 `CFBundleShortVersionString` 还留着新版本号，Finder 里看到「已更新」但跑起来是旧版。现在版本号与文件一起回滚，并且**回滚后照样重新拉起**——用户不该停在打不开的状态。
