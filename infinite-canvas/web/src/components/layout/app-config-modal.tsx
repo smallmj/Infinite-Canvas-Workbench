@@ -10,6 +10,7 @@ import { LOCAL_ONLY } from "@/constant/app-mode";
 import { DSH_EMBEDDED } from "@/constant/runtime-config";
 import { videoResolutionOptions } from "@/components/video-settings-panel";
 import { ChannelEditorDrawer } from "@/components/layout/channel-editor-drawer";
+import { ConfigComfyConnection } from "@/components/layout/config-comfy-connection";
 import { ConfigLocalProxy } from "@/components/layout/config-local-proxy";
 import { ConfigPromptSources } from "@/components/layout/config-prompt-sources";
 import { ConfigLocalStorage } from "@/components/layout/config-local-storage";
@@ -729,6 +730,11 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                                 </section>
                             </Form>
                         ),
+                    },
+                    {
+                        key: "comfy-connection",
+                        label: t("config.tabs.comfyConnection"),
+                        children: <ConfigComfyConnection />,
                     },
                     {
                         key: "resources",

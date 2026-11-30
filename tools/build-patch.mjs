@@ -40,7 +40,15 @@ if (!jsText.includes(version)) {
 const out = path.resolve(arg("out", path.join("patches", `${version}.zip`)));
 const writeManifest = args.includes("--write-manifest");
 const deleteFile = arg("delete", "");
-const patchBase = arg("base", "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master");
+// 下载地址的默认前缀。v0.26.0 起只发 GitHub，所以默认值就是 GitHub Release 的资产目录：
+// `<repo>/releases/download/<tag>`。写死的魔搭前缀会让清单指向一个不再更新的目录。
+// 发行仓地址与清单里的 `repository` 保持同一个来源，避免两处各写一遍再分叉。
+const repository = arg("repository", "https://github.com/smallmj/Infinite-Canvas-Workbench").replace(/\/+$/, "");
+const patchBase = arg("base", `${repository}/releases/download/${version}`);
+// 本地路径（--out）与「发布到 Release 上的资产名」是两件事：本地按平台分目录，
+// 资产名则必须全局唯一。默认值保持老行为（就是版本号），需要时用 --patch-name 覆盖。
+const assetName = arg("patch-name", `${version}.zip`).replace(/^\/+/, "");
+const macAssetName = arg("patch-name", `${version}.zip`).replace(/^\/+/, "");
 
 const INCLUDE = [
     "VERSION",
@@ -68,6 +76,8 @@ const INCLUDE = [
 
 const EXCLUDE = [
     /^update\.json$/i,
+    // mac 的清单也不能进 Windows 补丁：两端的版本号一致但下载地址不同。
+    /^update-mac\.json$/i,
     /^data(\/|$)/i,
     /^models(\/|$)/i,
     /^node(\/|$)/i,
@@ -228,11 +238,61 @@ if (writeManifest) {
     manifest.version = version;
     const now = new Date();
     manifest.publishedAt = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    // 资产名默认沿用版本号；给了 --patch-name 就用它。两个补丁都上传到同一个
+    // Release，而 GitHub 的资产名是平铺的 —— 同名会互相覆盖。
     manifest.patch = {
-        url: `${patchBase}/patches/${version}.zip`,
+        url: `${patchBase}/${assetName}`,
         sha256,
         size: bytes,
     };
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 }
-console.log(JSON.stringify({ ok: true, version, out, size: bytes, sha256, manifestWritten: Boolean(manifest) }, null, 2));
+// mac 的清单单独填。
+//
+// 为什么不复用上面那段 --write-manifest：那段改的是 update.json（Windows），
+// 而本工单的硬约束是「update.json 一个字段都不改」。所以 mac 这条路径只写
+// update-mac.json，且在这里做一次「Windows 清单确实没动」的自检，
+// 防止以后有人顺手把两份清单一起改。
+const writeMacManifest = args.includes("--write-mac-manifest");
+let macManifest = null;
+if (writeMacManifest) {
+    const macPath = path.join(root, "update-mac.json");
+    const before = fs.existsSync(path.join(root, "update.json")) ? fs.readFileSync(path.join(root, "update.json")) : null;
+    const current = JSON.parse(fs.readFileSync(macPath, "utf8"));
+    // 默认与 Windows 补丁同一个 GitHub Release 资产目录：只发 GitHub，不再有魔搭。
+    const patchBaseUrl = arg("patch-base", patchBase).replace(/\/+$/, "");
+    const dmgFile = arg("dmg", "");
+    const now = new Date();
+    macManifest = {
+        ...current,
+        version,
+        publishedAt: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`,
+        patch: { url: `${patchBaseUrl}/${macAssetName}`, sha256, size: bytes },
+    };
+    if (dmgFile) {
+        const resolvedDmg = path.resolve(dmgFile);
+        if (!fs.existsSync(resolvedDmg)) throw new Error(`找不到 dmg：${resolvedDmg}`);
+        const dmgBytes = fs.readFileSync(resolvedDmg);
+        // dmg 与补丁默认放同一个目录：`--patch-base` 指到哪，dmg 就跟到哪。
+        // （用 dirname 会让 .../patches/mac/v1.zip 的 dmg 落到 .../patches/ 去，
+        //  两个产物分开目录没有理由，还容易在发布时漏传。）
+        const dmgBaseUrl = arg("dmg-base", patchBaseUrl.replace(/\/+$/, ""));
+        macManifest.dmg = {
+            url: `${dmgBaseUrl}/${encodeURIComponent(path.basename(resolvedDmg))}`,
+            sha256: crypto.createHash("sha256").update(dmgBytes).digest("hex"),
+            size: dmgBytes.length,
+        };
+    }
+    fs.writeFileSync(macPath, `${JSON.stringify(macManifest, null, 2)}\n`, "utf8");
+    const after = fs.existsSync(path.join(root, "update.json")) ? fs.readFileSync(path.join(root, "update.json")) : null;
+    if (before && after && !before.equals(after)) {
+        throw new Error("更新 mac 清单时顺带改到了 update.json；Windows 清单必须保持不变");
+    }
+}
+console.log(
+    JSON.stringify(
+        { ok: true, version, out, size: bytes, sha256, manifestWritten: Boolean(manifest), macManifestWritten: Boolean(macManifest) },
+        null,
+        2,
+    ),
+);

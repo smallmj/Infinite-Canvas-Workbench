@@ -13,7 +13,11 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const indexFile = path.join(root, "resources", "index.json");
 const FOUR_VIEW_IDS = ["krea2_turbo_fp8_scaled", "qwen3vl_4b_fp8_scaled", "qwen_image_vae", "krea2_four_view_lora"];
 const VDN_WORKFLOWS = ["video-h3-ref2va", "video-h3-t2v", "video-h3-frames", "video-h3-character-swap"];
-const NOVDN_WORKFLOWS = ["video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn"];
+// v0.25.0 起 H3 对外只暴露合并后的「无VDN」单条目；t2v/frames 的 noVDN 卡片
+// 收进 video-h3-ref2va-novdn 的模式切换（hidden），但依赖仍留在 workflowDependencies。
+const NOVDN_WORKFLOWS = ["video-h3-ref2va-novdn"];
+// 卡片只留合并后的一条，但依赖表仍为已安装用户保留 t2v/frames 的运行期检查。
+const NOVDN_DEPENDENCIES = ["video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn"];
 const RETIRED_IDS = [
     "h3_vdn_stage_model",
     "h3_vdn_stage_turbo_adapter",
@@ -114,7 +118,7 @@ function assertNoRetiredEntries(status) {
     const h3 = packByName(status, "h3");
     assert.ok(h3, "h3 pack is missing");
     assert.deepEqual(h3.workflows, NOVDN_WORKFLOWS);
-    assert.deepEqual(h3.workflowDependencies.map((workflow) => workflow.id), NOVDN_WORKFLOWS);
+    assert.deepEqual(h3.workflowDependencies.map((workflow) => workflow.id), NOVDN_DEPENDENCIES);
     for (const id of RETIRED_IDS) {
         assert.equal(h3.resourceIds.includes(id), false, `${id} leaked into pack resources`);
         assert.equal(h3.optionalIds.includes(id), false, `${id} leaked into pack optionals`);
@@ -248,18 +252,24 @@ test("C1 old remote index keeps the four-view card and blocks retired downloads"
     }
 });
 
-test("C2 new remote index matches old-index behavior without duplicating packs", async () => {
+test("C2 a newer local index matches old-index behavior without duplicating packs", async () => {
     const payload = { value: null };
     const { server, url } = await serveIndex(payload);
-    const workspace = await tempWorkspace({ localIndex: legacyIndex() });
+    // v0.25.0 起 refresh 只用本机索引（远端可能落后于随包 authored 索引，
+    // 不能用它覆盖本地新增卡），所以「新索引」这条走本机索引路径。
+    const current = readIndex();
+    const workspace = await tempWorkspace({ localIndex: current });
     const manager = createManager({ workspace, indexUrl: url });
     try {
         await manager.init();
-        assert.equal(manager.status().indexVersion, "2026.10.31-31");
+        let status = manager.status();
+        assert.equal(status.indexVersion, current.version);
+        assert.equal(status.indexSource, "local");
+        // 远端即使随后可用，也不能覆盖较新的本机索引。
         payload.value = readIndex();
-        const status = await manager.refresh();
-        assert.equal(status.indexVersion, "2026.11.06-40");
-        assert.equal(status.indexSource, "remote");
+        status = await manager.refresh();
+        assert.equal(status.indexVersion, current.version);
+        assert.equal(status.indexSource, "local");
         const agentPack = status.packs.find((pack) => pack.id === "agent");
         assert.equal(agentPack?.kind, "runtime");
         assert.equal(agentPack?.runtime?.sha256, "759f93fdedf60696d351abbae7ca4515ceb37470475b345a6e6b664ad09a0ce3");
@@ -270,7 +280,6 @@ test("C2 new remote index matches old-index behavior without duplicating packs",
         assert.equal(fourViews[0].standalone, true);
         const fourView = status.resources.filter((item) => FOUR_VIEW_IDS.includes(item.id));
         assert.equal(fourView.length, 4);
-        const current = readIndex();
         for (const id of FOUR_VIEW_IDS) {
             const served = fourView.find((item) => item.id === id);
             const expected = current.resources.find((item) => item.id === id);

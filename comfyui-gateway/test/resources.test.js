@@ -108,6 +108,8 @@ test("explicit user replacement overrides an automatic similarity match", async 
     const resources = path.join(root, "resources");
     await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
     await fsp.writeFile(path.join(comfy, "models", "vae", "test-vae-int8.safetensors"), "x");
+    // 自选替换的目标必须是磁盘上真实存在的文件（setup.setModelAliases 也这样要求）。
+    await fsp.writeFile(path.join(comfy, "models", "vae", "local-vae.safetensors"), "y");
     await fsp.mkdir(data, { recursive: true });
     await fsp.mkdir(resources, { recursive: true });
     const index = {
@@ -156,6 +158,7 @@ test("user replacement still wins when the expected file is present", async () =
     const resources = path.join(root, "resources");
     await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
     await fsp.writeFile(path.join(comfy, "models", "vae", "test-vae.safetensors"), "0123456789");
+    await fsp.writeFile(path.join(comfy, "models", "vae", "local-vae.safetensors"), "y");
     await fsp.mkdir(data, { recursive: true });
     await fsp.mkdir(resources, { recursive: true });
     const index = {
@@ -202,6 +205,8 @@ test("resource replacement marks a missing model present and skips download", as
     const data = path.join(root, "data");
     const resources = path.join(root, "resources");
     await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
+    // 被替换成的那份文件真实存在；资源包里的那份不存在，所以仍然「缺失」但要跳过下载。
+    await fsp.writeFile(path.join(comfy, "models", "vae", "local-vae.safetensors"), "y");
     await fsp.mkdir(data, { recursive: true });
     await fsp.mkdir(resources, { recursive: true });
     const index = {
@@ -911,7 +916,8 @@ test("krea2 and four-view packs keep the base workflow and standalone resource e
     ]);
     assert.equal(index.resources.some((item) => item.id === "krea2_darkbrush_lora"), false);
     assert.equal(index.resources.some((item) => item.id === "krea2_retroanime_lora"), false);
-    assert.equal(index.resources.length, 89);
+    // 数量跟着随包 authored 索引（2026.11.18-3：新增 HyperFlow / H3-Image / YuE2 等资源）。
+    assert.equal(index.resources.length, 107);
 });
 
 test("moss pack no longer ships Balanced workflows or the local bake resource", () => {
@@ -1012,11 +1018,9 @@ test("h3 pack exposes only noVDN workflows while keeping VDN runtime dependencie
     assert.equal(pack.planned, false);
     assert.equal(pack.optional, true);
     assert.equal(pack.autoRecommend, false);
-    assert.deepEqual(pack.workflows, [
-        "video-h3-ref2va-novdn",
-        "video-h3-t2v-novdn",
-        "video-h3-frames-novdn",
-    ]);
+    // v0.25.0 把 H3 收敛成一条合并条目；t2v/frames 的 noVDN 卡片变成模式（hidden），
+    // 但依赖仍留在 workflowDependencies 供已安装用户做运行期检查。
+    assert.deepEqual(pack.workflows, ["video-h3-ref2va-novdn"]);
     const byId = new Map(index.resources.map((item) => [item.id, item]));
     const optional = new Set(pack.optionalResources || []);
     const required = pack.resources.filter((id) => !optional.has(id));
@@ -1046,10 +1050,18 @@ test("h3 pack exposes only noVDN workflows while keeping VDN runtime dependencie
     assert.equal(decoderEngine.builder.kind, "h3-trt-vae");
     assert.deepEqual(decoderEngine.requires, ["h3_vae_onnx_decoder", "h3_vae_onnx_decoder_data"]);
     const registry = JSON.parse(fs.readFileSync(new URL("../workflows/registry.json", import.meta.url), "utf8"));
-    for (const id of ["video-h3-ref2va", "video-h3-t2v", "video-h3-frames", "video-h3-character-swap"]) {
+    // v0.25.0 把 video-h3-t2v / video-h3-frames 合并进 video-h3-ref2va（按其模式切换），
+    // 所以注册表里只剩合并条目和两个 hidden 的 noVDN 变体，它们都必须仍可被调用。
+    for (const id of ["video-h3-ref2va", "video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn", "video-h3-character-swap"]) {
         const workflow = registry.workflows.find((item) => item.id === id);
         assert.ok(workflow, `${id} must remain registered for installed users`);
+    }
+    for (const id of ["video-h3-ref2va", "video-h3-ref2va-novdn", "video-h3-character-swap"]) {
+        const workflow = registry.workflows.find((item) => item.id === id);
         assert.notEqual(workflow.hidden, true, `${id} must remain callable after resource cards are hidden`);
+    }
+    for (const id of ["video-h3-t2v", "video-h3-frames"]) {
+        assert.equal(registry.workflows.some((item) => item.id === id), false, `${id} was merged into video-h3-ref2va`);
     }
     const ids = new Set(index.resources.map((item) => item.id));
     assert.equal(ids.size, index.resources.length, "duplicate resource ids");
@@ -1086,7 +1098,7 @@ test("resource status exposes standalone four-view and hides all VDN workflow ca
         assert.equal(krea2.optionalIds.includes("krea2_four_view_lora"), false);
 
         const h3 = status.packs.find((pack) => pack.id === "h3");
-        assert.deepEqual(h3.workflows, ["video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn"]);
+        assert.deepEqual(h3.workflows, ["video-h3-ref2va-novdn"]);
         assert.deepEqual(h3.workflowDependencies.map((workflow) => workflow.id), [
             "video-h3-ref2va-novdn",
             "video-h3-t2v-novdn",
@@ -1489,7 +1501,7 @@ test("remote resource index falls back to the backup URL", async () => {
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = server.address().port;
-    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify({ schema: 1, version: "local-test", packs: [], resources: [] }), "utf8");
+    // 没有本机索引时才会走远端（v0.25.0 起 refresh 只用本机索引，不再强制拉远端）。
     const manager = createResourceManager({
         config: {
             rootDir: root,
@@ -1511,6 +1523,13 @@ test("remote resource index falls back to the backup URL", async () => {
         const status = manager.status();
         assert.equal(status.indexVersion, "backup-test");
         assert.equal(status.indexSource, "remote-backup");
+
+        // 一旦本机索引存在，重扫只换算出本机安装状态，远端（可能更旧）不覆盖本地新增卡。
+        await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify({ schema: 1, version: "local-test", packs: [], resources: [] }), "utf8");
+        await manager.refresh();
+        const local = manager.status();
+        assert.equal(local.indexVersion, "local-test");
+        assert.equal(local.indexSource, "local");
     } finally {
         await new Promise((resolve) => server.close(resolve));
         await fsp.rm(root, { recursive: true, force: true });
@@ -1550,14 +1569,30 @@ test("packs declare weights and only bundled or sha-pinned third-party nodes", (
         for (const id of pack.resources || []) {
             const resource = byId.get(id);
             if (resource?.type === "node") {
-                // 插件包允许把随包节点作为“手动勾选修复”入口，但不能变成必装或自动推荐。
+                // v0.25.0 的包会带「必装」节点，但只限随包分发（autoInstall + resources/nodes）
+                // 的那种：启动器从本地复制，永远不从远端下载第三方节点。
+                if (resource.autoInstall === true) {
+                    assert.match(String(resource.bundleDir || ""), /^resources\/nodes\//, `${pack.id} required node ${id} must ship in resources/nodes`);
+                    assert.match(String(resource.target || ""), /^custom_nodes\//, `${pack.id} required node ${id} must land in custom_nodes`);
+                    assert.ok((resource.sources || []).some((source) => source?.kind === "bundled"), `${pack.id} required node ${id} must list a bundled source`);
+                    assert.equal(pack.optional, true, `${pack.id} must stay optional while it ships nodes`);
+                    assert.equal(pack.autoRecommend === false, true, `${pack.id} must not auto-recommend node ${id}`);
+                    continue;
+                }
+                // 需要用户从远端安装的第三方节点仍然只能作为可选修复入口。
                 assert.ok(optional.has(id), `${pack.id} lists required node ${id}`);
                 assert.equal(pack.optional, true, `${pack.id} must be optional to list user-installed node ${id}`);
                 assert.equal(pack.autoRecommend === false, true, `${pack.id} must not auto-recommend node ${id}`);
                 continue;
             }
             if (!optional.has(id)) {
-                assert.equal(resource?.type, "pip", `${pack.id} declares ${id} as required; only runtime pip resources may be required`);
+                // 必装资源要么是运行库（pip），要么是权重/编译产物，且必须声明落点；
+                // 「必需权重」自 v0.25.0 起是选择功能包即装默认变体的语义。
+                assert.equal(["pip", "model", "bake"].includes(resource?.type), true, `${pack.id} declares ${id} as required with type ${resource?.type}`);
+                assert.ok(String(resource?.target || "").trim(), `${pack.id} required ${id} needs a target`);
+                assert.notEqual(resource?.downloadable, false, `${pack.id} required ${id} must not be retired`);
+            } else {
+                assert.ok(resource, `${pack.id} lists unknown optional ${id}`);
             }
         }
         for (const [workflowId, ids] of Object.entries(pack.workflowDependencies || {})) {
@@ -1569,7 +1604,9 @@ test("packs declare weights and only bundled or sha-pinned third-party nodes", (
                         // 随包节点由启动器从 bundleDir 复制，不走远端下载，因此不钉 sha256。
                         assert.match(String(resource.bundleDir || ""), /^resources\/nodes\//, `${id} bundled node needs bundleDir`);
                         assert.match(String(resource.target || ""), /^custom_nodes\//, `${id} bundled node needs custom_nodes target`);
-                        assert.ok(resource.sources.every((source) => source?.kind === "bundled"), `${id} bundled node must not list remote sources`);
+                        // 随包节点可以有上游仓库 URL 作为来源标注/退路，但必须自己带 bundled 来源，
+                        // 启动器实际复制的是 bundleDir，不会去远端下载。
+                        assert.ok(resource.sources.some((source) => source?.kind === "bundled"), `${id} bundled node must list a bundled source`);
                     } else {
                         assert.match(String(resource.sha256 || ""), /^[0-9a-f]{64}$/, `${workflowId} node ${id} must pin sha256`);
                     }
@@ -1782,7 +1819,10 @@ test("sage wheel matrix selects by python, torch and cuda", () => {
             { python: ">=3.9", torch: ">=2.7.1,<2.8.0", cuda: "12.8", url: "cu128-2.7.1" },
         ],
     };
-    const pick = (python, torch, cuda) => selectPipWheelForRuntime(resource, { python, torch, cuda })?.url || "";
+    // 这套夹具是 Windows/CUDA 轮：选轮语义本身与平台无关，但平台过滤会先把
+    // CUDA 轮从非 Windows 平台剔掉，所以要显式声明平台才是在测「按 python/torch/cuda 匹配」。
+    // mac 上的过滤行为由 pip-platform-gap.test.js 覆盖。
+    const pick = (python, torch, cuda) => selectPipWheelForRuntime(resource, { python, torch, cuda }, { platform: "win32" })?.url || "";
     assert.equal(pick("3.12", "2.12.0+cu130", "13.0"), "cu130-2.10");
     assert.equal(pick("3.12", "2.9.1+cu130", "13.0"), "cu130-2.9.1");
     assert.equal(pick("3.12", "2.9.0+cu130", "13.0"), "cu130-2.9.0");
@@ -1815,7 +1855,7 @@ test("release index includes sage runtime in every H3 workflow", () => {
     assert.equal(sage.module, "sageattention");
     assert.equal(sage.wheelMatrix.length, 10);
     assert.ok(sage.wheelMatrix.every((item) => item.url && item.sha256 && item.size > 0));
-    const pick = (runtime) => selectPipWheelForRuntime(sage, runtime)?.url || "";
+    const pick = (runtime) => selectPipWheelForRuntime(sage, runtime, { platform: "win32" })?.url || "";
     assert.match(pick({ python: "3.12", torch: "2.9.1+cu130", cuda: "13.0" }), /cu130torch2.9.1.post6/);
     assert.match(pick({ python: "3.12", torch: "2.12.0+cu130", cuda: "13.0" }), /cu130torch2.10.0andhigher.post6/);
     assert.match(pick({ python: "3.12", torch: "2.8.0+cu128", cuda: "12.8" }), /cu128torch2.8.0.post3/);
@@ -2304,6 +2344,304 @@ test("loader-only names never count as present without the file", async () => {
         assert.equal(manager.status().resources[0].status, "missing");
         live = false;
         assert.equal(manager.status().resources[0].status, "missing");
+    } finally {
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// ---------------------------------------------------------------- 判「已安装」以磁盘为准
+
+// 复现 #15：文件从磁盘删除后「立刻」点安装，作业报「资源已齐全」items: []，
+// 磁盘上仍然什么都没有。原因是清单缓存（5 秒 TTL）里还留着删除前的条目，
+// 于是判定跳过了磁盘。这里断言的是对外行为：删完立刻装，必须真的重新下载并落盘。
+test("install re-downloads a file deleted after the inventory was read", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-deleted-after-read-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+
+    const payload = crypto.randomBytes(32 * 1024);
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+        requests += 1;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", payload.length);
+        res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const target = path.join(comfy, "models", "vae", "test.bin");
+    await fsp.writeFile(target, payload);
+
+    const index = {
+        schema: 1,
+        version: "test-deleted-after-read-1",
+        packs: [{ id: "test", resources: ["test-file"] }],
+        resources: [
+            {
+                id: "test-file",
+                type: "model",
+                label: "Test file",
+                target: "vae/test.bin",
+                size: payload.length,
+                sha256: digest,
+                sources: [{ url: `http://127.0.0.1:${port}/test.bin` }],
+            },
+            // 同目录的另一个缺失资源：它的判定会遍历该目录，从而把 test.bin 写进清单缓存。
+            // 真实场景里就是资源中心一次性扫过几十个资源。
+            {
+                id: "other-file",
+                type: "model",
+                label: "Other file",
+                target: "vae/other.bin",
+                size: 1234,
+                sources: [{ url: `http://127.0.0.1:${port}/other.bin` }],
+            },
+        ],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: { loaderOptions: () => ({ VAELoader: ["test.bin"] }), status: () => ({ comfyReachable: true }), scan: async () => ({}) },
+        logger: null,
+    });
+
+    try {
+        await manager.init();
+        // 先读一次状态：这会填充清单缓存（用户看到「已安装」的正常路径）。
+        assert.equal(manager.status().resources.find((item) => item.id === "test-file").status, "present");
+
+        // 用户从磁盘删掉文件，然后立刻点安装。
+        await fsp.unlink(target);
+        assert.equal(fs.existsSync(target), false);
+
+        const job = manager.install({ ids: ["test-file"] });
+        // 关键断言：不能在删除后的第一次点击就报「已齐全」。
+        assert.equal(job.items.length, 1, `应为缺失并排队下载，实际 message=${job.message}`);
+
+        const finished = await waitForJob(manager, job.id);
+        assert.equal(finished.status, "done", JSON.stringify(finished));
+        assert.deepEqual(await fsp.readFile(target), payload, "必须真的重新下载并落盘");
+        assert.ok(requests > 0, "应当发起过下载请求");
+        assert.equal(manager.status().resources.find((item) => item.id === "test-file").status, "present");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// 报告清单只能补充相对路径/别名，不能单独把不存在的文件判成存在。
+// 这里清单里有一条「同 basename、不同子目录」的历史条目（体积也相同），
+// 文件已经不在磁盘上：判定必须是缺失，安装必须重新下载。
+test("an inventory entry pointing at a deleted file is reported missing", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-stale-inventory-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models", "vae", "sub"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+
+    const payload = Buffer.alloc(4096, 3);
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    const nested = path.join(comfy, "models", "vae", "sub", "test.bin");
+    await fsp.writeFile(nested, payload);
+
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+        requests += 1;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", payload.length);
+        res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const index = {
+        schema: 1,
+        version: "test-stale-inventory-1",
+        packs: [{ id: "test", resources: ["test-file"] }],
+        resources: [
+            {
+                id: "test-file",
+                type: "model",
+                label: "Test file",
+                target: "vae/test.bin",
+                size: payload.length,
+                sha256: digest,
+                sources: [{ url: `http://127.0.0.1:${port}/test.bin` }],
+            },
+        ],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: { loaderOptions: () => ({}), status: () => ({ comfyReachable: true }), scan: async () => ({}) },
+        logger: null,
+    });
+
+    try {
+        await manager.init();
+        // 缓存里有 sub/test.bin（同 basename、同体积），按名字能认上。
+        assert.equal(manager.status().resources[0].status, "present");
+
+        await fsp.unlink(nested);
+        const item = manager.status().resources[0];
+        assert.equal(item.status, "missing", `清单指向的文件已不存在，必须报缺失（matchedBy=${item.matchedBy}）`);
+
+        const job = manager.install({ ids: ["test-file"] });
+        assert.equal(job.items.length, 1, `应为缺失并排队下载，实际 message=${job.message}`);
+        const finished = await waitForJob(manager, job.id);
+        assert.equal(finished.status, "done", JSON.stringify(finished));
+        assert.deepEqual(await fsp.readFile(path.join(comfy, "models", "vae", "test.bin")), payload);
+        assert.ok(requests > 0, "应当发起过下载请求");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// 同一个洞的另一条路径：用户「自选替换」的别名靠 loader 列表解析出文件名，
+// 而 loader 列表是执行端启动时的快照。别名指向的文件被删掉后，仍然不能算已安装。
+test("a user alias resolved from a stale loader list is not present once the file is gone", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-alias-deleted-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models", "vae"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+
+    const mine = path.join(comfy, "models", "vae", "mine.safetensors");
+    await fsp.writeFile(mine, "0123456789");
+
+    const payload = Buffer.alloc(2048, 5);
+    const digest = crypto.createHash("sha256").update(payload).digest("hex");
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+        requests += 1;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", payload.length);
+        res.end(payload);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const index = {
+        schema: 1,
+        version: "test-alias-deleted-1",
+        packs: [{ id: "test", resources: ["test-vae"] }],
+        resources: [
+            {
+                id: "test-vae",
+                type: "model",
+                label: "Test VAE",
+                target: "vae/test-vae.safetensors",
+                size: payload.length,
+                sha256: digest,
+                sources: [{ url: `http://127.0.0.1:${port}/test-vae.safetensors` }],
+            },
+        ],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+
+    // loader 列表是陈旧快照：一直报 mine.safetensors，即使文件已被删除。
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: {
+            loaderOptions: () => ({ VAELoader: ["mine.safetensors"] }),
+            userModelAliasFor: () => "mine.safetensors",
+            status: () => ({ comfyReachable: true }),
+            scan: async () => ({}),
+        },
+        logger: null,
+    });
+
+    try {
+        await manager.init();
+        assert.equal(manager.status().resources[0].status, "present");
+        assert.equal(manager.status().resources[0].matchedBy, "alias");
+
+        await fsp.unlink(mine);
+        const item = manager.status().resources[0];
+        assert.equal(item.status, "missing", `别名指向的文件已不存在，必须报缺失（matchedBy=${item.matchedBy}）`);
+
+        const job = manager.install({ ids: ["test-vae"] });
+        assert.equal(job.items.length, 1, `应为缺失并排队下载，实际 message=${job.message}`);
+        const finished = await waitForJob(manager, job.id);
+        assert.equal(finished.status, "done", JSON.stringify(finished));
+        assert.deepEqual(await fsp.readFile(path.join(comfy, "models", "vae", "test-vae.safetensors")), payload);
+        assert.ok(requests > 0, "应当发起过下载请求");
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+        await fsp.rm(root, { recursive: true, force: true });
+    }
+});
+
+// 内部工具的缺口不该被资源中心翻译成「装一下就好」：
+// 若某个资源包将来依赖了内部工作流，它的安装入口必须是空的、且不给安装动作。
+test("an internal workflow never becomes an installable row in the resource center", async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "resource-internal-workflow-test-"));
+    const comfy = path.join(root, "ComfyUI");
+    const data = path.join(root, "data");
+    const resources = path.join(root, "resources");
+    await fsp.mkdir(path.join(comfy, "models"), { recursive: true });
+    await fsp.mkdir(data, { recursive: true });
+    await fsp.mkdir(resources, { recursive: true });
+    const index = {
+        schema: 1,
+        version: "internal-workflow-test",
+        packs: [{
+            id: "test",
+            family: "test",
+            tier: "standard",
+            resources: ["missing_weight"],
+            workflowDependencies: { internal: ["missing_weight"], public: ["missing_weight"] },
+            requirements: { vramFloorGb: 8, weightsGb: 10, ramBaseGb: 8, safety: 0.15, recommendVramGb: 12 },
+        }],
+        resources: [{
+            id: "missing_weight",
+            type: "model",
+            label: "缺失权重",
+            target: "diffusion_models/absent.safetensors",
+            size: 1024,
+            sources: [{ url: "https://example.invalid/absent.safetensors", label: "示例" }],
+        }],
+    };
+    await fsp.writeFile(path.join(resources, "index.json"), JSON.stringify(index), "utf8");
+    const manager = createResourceManager({
+        config: { rootDir: root, dataDir: data, comfyDir: comfy, comfyWorkflowsDir: "", resourcesIndexUrl: "", resourcesFetchTimeoutMs: 1000, resourceConcurrency: 1 },
+        setup: {
+            loaderOptions: () => ({}),
+            status: () => ({ comfyReachable: true }),
+            scan: async () => ({}),
+            workflowStatus: (id) => id === "internal"
+                ? { available: false, kind: "internal", action: null, problems: [{ type: "node", message: "缺少节点 InternalOnlyNode" }] }
+                : { available: false, kind: "resource-gap", action: "install-resources", problems: [{ type: "model", message: "缺少权重" }] },
+        },
+        registry: { resolve: (id) => ({ id, label: id, hidden: id === "internal", internal: id === "internal", variantLabels: {} }) },
+        logger: null,
+    });
+    try {
+        await manager.init();
+        const rows = manager.status().packs[0].workflowDependencies;
+        const internal = rows.find((row) => row.id === "internal");
+        assert.ok(internal, "内部工作流行仍要出现，资源中心才知道它被谁依赖");
+        assert.equal(internal.kind, "internal");
+        assert.equal(internal.action, null);
+        // 关键：没有可点的安装入口 —— 这就是死路的定义。
+        assert.deepEqual(internal.installIds, [], `内部工作流不该给出安装项：${internal.installIds.join(", ")}`);
+        // 对照：同一份依赖挂在公开工作流上时仍可安装。
+        const publicRow = rows.find((row) => row.id === "public");
+        assert.equal(publicRow.action, "install-resources");
+        assert.deepEqual(publicRow.installIds, ["missing_weight"]);
     } finally {
         await fsp.rm(root, { recursive: true, force: true });
     }

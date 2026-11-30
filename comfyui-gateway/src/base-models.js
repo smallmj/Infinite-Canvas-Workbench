@@ -1,9 +1,9 @@
 import path from "node:path";
 
-import { slugify } from "./util.js";
+import { fileBaseName, slugify } from "./util.js";
 
 function stripExtension(file) {
-  return path.basename(String(file || ""), path.extname(String(file || "")));
+  return fileBaseName(String(file || ""), path.extname(String(file || "")));
 }
 
 function matches(file, pattern) {
@@ -30,7 +30,7 @@ function accepted(file, config) {
 function uniqueBaseFiles(files) {
   const seen = new Set();
   return files.filter((file) => {
-    const key = path.basename(String(file || "")).toLowerCase();
+    const key = fileBaseName(String(file || "")).toLowerCase();
     if (!key || seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -86,7 +86,7 @@ function shortType(type) {
 }
 
 function aliasFor(config, file) {
-  return config?.aliases?.[file] || config?.aliases?.[path.basename(String(file || ""))] || "";
+  return config?.aliases?.[file] || config?.aliases?.[fileBaseName(String(file || ""))] || "";
 }
 
 function loaderFiles(config, loaderOptions) {
@@ -100,8 +100,8 @@ function matchLoaderFile(config, loaderOptions, file) {
   if (!target) return "";
   const files = loaderFiles(config, loaderOptions);
   if (files.includes(target)) return target;
-  const base = path.basename(target).toLowerCase();
-  const matches = files.filter((item) => path.basename(String(item || "")).toLowerCase() === base);
+  const base = fileBaseName(target).toLowerCase();
+  const matches = files.filter((item) => fileBaseName(String(item || "")).toLowerCase() === base);
   return matches.length === 1 ? matches[0] : "";
 }
 
@@ -166,7 +166,7 @@ export function modelIdFor(entry, variant) {
 }
 
 function sameBaseFile(a, b) {
-  return path.basename(String(a || "")).toLowerCase() === path.basename(String(b || "")).toLowerCase();
+  return fileBaseName(String(a || "")).toLowerCase() === fileBaseName(String(b || "")).toLowerCase();
 }
 
 export function listModelDescriptors(entries, loaderOptions) {

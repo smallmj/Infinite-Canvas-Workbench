@@ -10,7 +10,11 @@ test("upload filenames stay unique for references with the same original name", 
   assert.equal(uniqueFileName("AI_.png", "aaaa"), "AI_-aaaa.png");
   assert.equal(uniqueFileName("AI_.png", "bbbb"), "AI_-bbbb.png");
   assert.equal(uniqueFileName("reference", "cccc"), "reference-cccc.png");
-  assert.equal(uniqueFileName("my image.JPG", "dddd"), "my_image-dddd.JPG");
+  // v0.25.0 起扩展名统一走 normalizeMediaExtension（小写 + 按 mime 兜底），
+  // 保证送去 ComfyUI 的文件名扩展名稳定；原断言写于 only-name 版本。
+  assert.equal(uniqueFileName("my image.JPG", "dddd"), "my_image-dddd.jpg");
+  assert.equal(uniqueFileName("my image.JPG", "dddd", "image/jpeg"), "my_image-dddd.jpg");
+  assert.equal(uniqueFileName("scan.raw", "eeee", "image/png"), "scan-eeee.png");
 });
 
 test("framesFromSeconds converts to H3 frames and rejects bad input", () => {

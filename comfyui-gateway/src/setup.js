@@ -10,6 +10,7 @@ import { findSimilarModel } from "./model-match.js";
 import { MODEL_LOADER_SPECS as LOADER_SPECS, discoverModelLoaderSpecs } from "./model-loaders.js";
 import { MODEL_DIR_KEYS, collectModelRoots, modelRelativePath } from "./model-paths.js";
 import { tierRequiresStatus } from "./moss-tier.js";
+import { availabilityAction, availabilityKind, platformProblems } from "./platform-availability.js";
 import { nowIso, randomId, truncate, writeJsonAtomic } from "./util.js";
 
 function safeStat(file) {
@@ -749,7 +750,10 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
             await persist();
             const started = Date.now();
             try {
-                await comfy.systemStats();
+                // /system_stats 本来就是这次的探活请求（失败即降级），这里只是不再丢弃返回值：
+                // 它是平台对账唯一的事实来源（设备类型与可用内存，ADR 0002）。
+                // 接口存在但内容为空时，platformProblems 会返回空结论而不是猜。
+                const systemStats = await comfy.systemStats();
                 const objectInfo = await comfy.objectInfo();
                 const folderPaths = typeof comfy.folderPaths === "function" ? await comfy.folderPaths() : {};
                 const classes = new Set(Object.keys(objectInfo || {}));
@@ -759,7 +763,7 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
                 const auto = buildAutoAliases(loaders, specs);
                 // view 是本次扫描的局部构建视图；校验和别名解析都只读它，
                 // 不能提前写入公开 catalog/specs/availability。
-                const view = { loaderCatalog: catalog, loaderSpecs: specs, nodeClasses: classes, folderPaths, autoAliases: auto };
+                const view = { loaderCatalog: catalog, loaderSpecs: specs, nodeClasses: classes, folderPaths, autoAliases: auto, systemStats };
                 const loraOptions = new Set([
                     ...loaderOptionsFor("LoraLoaderModelOnly", "lora_name", view),
                     ...loaderOptionsFor("LoraLoader", "lora_name", view),
@@ -831,7 +835,9 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
                     const precision = { bf16: hasPrecision(precisionFiles.bf16), int8: hasPrecision(precisionFiles.int8) };
                     const tierProblems = Object.values(tierStatus).flatMap((tier) => tier.problems || []);
                     const runtimeProblems = typeof runtimeProblemProvider === "function" ? runtimeProblemProvider(entry.id) || [] : [];
-                    const problems = [...baseProblems, ...variantProblems, ...tierProblems, ...runtimeProblems];
+                    // 平台缺口排在最前：后端不对时「缺不缺权重」不是用户该看到的结论。
+                    const basePlatformProblems = platformProblems(entry, view.systemStats);
+                    const problems = [...basePlatformProblems, ...baseProblems, ...variantProblems, ...tierProblems, ...runtimeProblems];
                     const unique = [];
                     for (const problem of problems) {
                         const key = `${problem.type}:${problem.message}`;
@@ -845,15 +851,22 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
                     const anyTierAvailable = Object.values(tierStatus).some((tier) => tier.available);
                     const available = runtimeProblems.length === 0 && (baseAvailable || anyVariantAvailable || anyTierAvailable);
                     const variants = Object.fromEntries(Object.entries(variantStatus).map(([mode, list]) => [mode, { available: list.length === 0, problems: list }]));
-                    nextAvailability.set(entry.id, { available, problems: unique, variants, tiers: tierStatus, precision });
-                    if (entry.hidden) continue;
+                    // 四态由 problems 类型派生，不另存一份会漂移的状态机；
+                    // 唯一例外是内部工具——它由注册表声明，不看 problems。
+                    // 它的不完整不是「用户该去装」，报成资源缺口就是死路。
+                    const internal = entry.internal === true;
+                    const kind = availabilityKind({ available, internal }, unique);
+                    nextAvailability.set(entry.id, { available, kind, action: availabilityAction(kind), internal, problems: unique, variants, tiers: tierStatus, precision });
+                    // 用户面无入口的条目（hidden）不进模型清单、不进缺口统计；
+                    // 内部工具还有一层：连「装一下就好」的缺口语义都不给。
+                    if (entry.hidden || internal) continue;
                     for (const problem of unique) {
                         if (problem.type === "model") missingModels.add(problem.message);
                         if (problem.type === "node") missingNodes.add(problem.message);
                         if (problem.type === "runtime") missingRuntime.add(problem.message);
                         if (problem.type === "restart") missingRestart.add(problem.message);
                     }
-                    workflows.push({ id: entry.id, name: entry.name, type: entry.type, available, problems: unique, variants, tiers: tierStatus, precision });
+                    workflows.push({ id: entry.id, name: entry.name, type: entry.type, available, kind, action: availabilityAction(kind), problems: unique, variants, tiers: tierStatus, precision });
                 }
                 const counts = {
                     total: workflows.length,
@@ -1065,9 +1078,13 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
     }
 
     function workflowStatus(id) {
+        // 离线/扫描中/不在快照里都只是「还没有结论」：kind 统一是 unknown，
+        // 既不能当可用，也不能让用户以为装点什么就能修（那会误报成资源缺口）。
         if (state.phase === "degraded") {
             return {
                 available: false,
+                kind: "unknown",
+                action: null,
                 stale: true,
                 problems: [{ type: "offline", message: "ComfyUI 未连接，暂时无法确认工作流可用性" }],
             };
@@ -1075,6 +1092,8 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
         if (!snapshot.committed) {
             return {
                 available: false,
+                kind: "unknown",
+                action: null,
                 checking: true,
                 problems: [{ type: "checking", message: "正在扫描 ComfyUI 模型与节点，请稍候" }],
             };
@@ -1082,12 +1101,14 @@ export function createSetupManager({ config, registry, comfy, logger, mainModelF
         if (!snapshotHasCurrentEntry(id)) {
             return {
                 available: false,
+                kind: "unknown",
+                action: null,
                 checking: true,
                 problems: [{ type: "checking", message: "工作流已变化，正在重新扫描模型与节点，请稍候" }],
             };
         }
         const entry = availability.get(id);
-        return entry || { available: false, problems: [{ type: "unknown", message: "该工作流不在最近一次扫描结果中，请重新扫描" }] };
+        return entry || { available: false, kind: "unknown", action: null, problems: [{ type: "unknown", message: "该工作流不在最近一次扫描结果中，请重新扫描" }] };
     }
 
     function loraNames() {

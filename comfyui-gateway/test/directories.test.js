@@ -70,18 +70,28 @@ test("detects ComfyUI layout and deeply scans model / LoRA / plugin folders", as
 test("writes a managed extra_model_paths block, backs up and removes it", async () => {
     const { root, comfyRoot } = await fixture();
     try {
+        // 托管块的 base_path 是「本机绝对目录」：用临时目录而不是 Windows 盘符，
+        // 否则 POSIX 上 D:/models 只是相对路径，断言会跟着进程 cwd 漂。未托管的段落
+        // 保持原样（含 Windows 盘符写法），用来确认我们只碰自己的托管块。
+        const models = path.join(root, "ManualModels");
+        const loras = path.join(root, "ManualLoras");
+        const nodes = path.join(root, "ManualNodes");
+        await fsp.mkdir(models, { recursive: true });
+        await fsp.mkdir(loras, { recursive: true });
+        await fsp.mkdir(nodes, { recursive: true });
         const file = path.join(comfyRoot, "extra_model_paths.yaml");
         await fsp.writeFile(file, "existing:\n  base_path: D:/existing\n  loras: .\n");
         const settings = normalizeDirectorySettings({
             mode: "manual",
             comfyDir: comfyRoot,
-            modelDirs: "D:/models",
-            loraDirs: "D:/loras",
-            customNodesDirs: "D:/nodes",
+            modelDirs: models,
+            loraDirs: loras,
+            customNodesDirs: nodes,
         });
         const yaml = buildManagedExtraPaths(settings);
         assert.match(yaml, /local_canvas_models_1:/);
-        assert.match(yaml, /base_path: "D:\/models"/);
+        assert.ok(yaml.includes(`base_path: "${settings.modelDirs[0]}"`), `managed base_path must be the resolved manual dir, got ${yaml}`);
+        assert.ok(yaml.includes(`base_path: "${settings.loraDirs[0]}"`), "managed lora base_path");
         assert.match(yaml, /custom_nodes: \./);
         const first = writeManagedExtraPaths(comfyRoot, settings);
         assert.equal(first.ok, true);

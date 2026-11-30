@@ -1317,7 +1317,11 @@ export type UpscaleWorkflow = {
     label: string;
     description?: string;
     available: boolean;
-    problems?: Array<{ message?: string }>;
+    // 四态：资源缺口装得上，平台缺口只能换权重变体或换执行端。
+    kind?: string | null;
+    action?: string | null;
+    requiresBackend?: string | null;
+    problems?: Array<{ type?: string; message?: string }>;
     parameters: UpscaleParameter[];
 };
 

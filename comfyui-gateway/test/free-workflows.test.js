@@ -415,12 +415,20 @@ test("a stray SaveImage chain is dropped in favour of the main output", () => {
     "93": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "missing.safetensors" } },
     "94": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } },
   };
-  const next = applyFreeInputs(workflow, {}, { prompt: "p" });
-  assert.equal(next["6"]?.class_type, "SaveImage", "main output kept");
-  assert.equal(next["90"], undefined, "stray save dropped");
-  assert.equal(next["93"], undefined, "stray model loader dropped");
-  assert.equal(next["1"], undefined, "unused LoadImage dropped");
-  assert.equal(Object.keys(next).length, 5);
+  // v0.25.0 起 prune 的根由「当前页 outputs」显式传入（多个输出全部保留），
+  // 不再由节点类型自动挑一个「主输出」。所以指定 keepOutputs 时游离输出才被丢掉。
+  const pruned = applyFreeInputs(workflow, {}, { prompt: "p", keepOutputs: ["6"] });
+  assert.equal(pruned["6"]?.class_type, "SaveImage", "main output kept");
+  assert.equal(pruned["90"], undefined, "stray save dropped");
+  assert.equal(pruned["93"], undefined, "stray model loader dropped");
+  assert.equal(pruned["1"], undefined, "unused LoadImage dropped");
+  assert.equal(Object.keys(pruned).length, 5);
+
+  // 没有显式 outputs 时两个输出都是根，各自的闭包取并集：两个 SaveImage 都保留。
+  const auto = applyFreeInputs(workflow, {}, { prompt: "p" });
+  assert.equal(auto["90"]?.class_type, "SaveImage", "a second output is kept when outputs are not pinned");
+  assert.equal(auto["93"]?.class_type, "CheckpointLoaderSimple", "the second output keeps its own model loader");
+  assert.equal(auto["1"], undefined, "an unreachable loader is still dropped");
 });
 
 test("UI conversion skips frontend-only group control nodes", () => {

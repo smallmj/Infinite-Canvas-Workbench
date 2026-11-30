@@ -3,9 +3,14 @@ import { AlertTriangle, ChevronDown, Download, HardDriveDownload, RefreshCw, Ser
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useResourceCapability } from "@/components/layout/use-resource-capability";
+import { availabilityBadge, workflowRowInstallable, workflowRowState } from "@/lib/canvas/platform-availability";
+import { formatShortfall, summarizeDisk } from "@/lib/resource-install";
+
 import {
     cancelResourceJob,
     fetchResourceJob,
+    fetchResourcePlan,
     fetchResourceStatus,
     formatBytes,
     installResources,
@@ -16,6 +21,8 @@ import {
     setWorkflowVisibility,
     type ResourceItem,
     type ResourceJob,
+    type ResourcePlan,
+    type ResourceSelection,
     type ResourcePack,
     type ResourceStatus,
 } from "@/services/api/resources";
@@ -27,6 +34,7 @@ const copyByLocale = {
     zh: {
         title: "添加工作流",
         subtitle: "只下载缺失的资源；已有同名模型会直接复用，不会重复下载。",
+        remoteBlocked: "远端模式不拥有执行端的文件系统，资源安装整块不可用。",
         refresh: "重新扫描",
         installSelected: "安装选中",
         installPack: "安装此包",
@@ -79,6 +87,10 @@ const copyByLocale = {
         workflowReady: "可用",
         workflowRestart: "待重启",
         workflowMismatch: "模型名未匹配",
+        workflowResourceGap: "缺资源",
+        workflowPlatformGap: "这台机器跑不了",
+        workflowInternal: "内部工具",
+        workflowInternalHint: "内部工具，没有直接入口；由公开功能在内部调用，不需要单独补装。",
         workflowEnabled: "启用",
         workflowDisabled: "已屏蔽",
         canvasEntry: "画布入口",
@@ -121,6 +133,10 @@ const copyByLocale = {
         license: "许可",
         note: "说明",
         emptyMissing: "所有必下资源都已具备。",
+        diskNeeded: "这次要下",
+        diskFree: "目标盘剩余",
+        diskPlatformGap: "当前平台不可用",
+        diskShortfallBlocked: "安装已被拦下：腾出空间后重试。",
         scanFirst: "正在读取资源状态…",
         expand: "展开",
         collapse: "收起",
@@ -136,6 +152,7 @@ const copyByLocale = {
     en: {
         title: "Add workflows",
         subtitle: "Only missing files are downloaded. Existing models with the same name are reused.",
+        remoteBlocked: "Remote mode does not own the executor's filesystem, so resource installation is unavailable.",
         refresh: "Rescan",
         installSelected: "Install selected",
         installPack: "Install pack",
@@ -188,6 +205,10 @@ const copyByLocale = {
         workflowReady: "Ready",
         workflowRestart: "Restart needed",
         workflowMismatch: "Model name not matched",
+        workflowResourceGap: "Missing resources",
+        workflowPlatformGap: "Not supported here",
+        workflowInternal: "Internal tool",
+        workflowInternalHint: "Internal tool with no direct entry; used by a public feature. Nothing to install separately.",
         workflowEnabled: "Enabled",
         workflowDisabled: "Hidden",
         canvasEntry: "Canvas entry",
@@ -230,6 +251,10 @@ const copyByLocale = {
         license: "License",
         note: "Note",
         emptyMissing: "All required resources are ready.",
+        diskNeeded: "This install downloads",
+        diskFree: "Free on target disk",
+        diskPlatformGap: "Unavailable on this platform",
+        diskShortfallBlocked: "Install blocked: free up space and retry.",
         scanFirst: "Loading resources…",
         expand: "Expand",
         collapse: "Collapse",
@@ -430,6 +455,9 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
     };
     const { i18n } = useTranslation();
     const copy = i18n.language.startsWith("zh") ? copyByLocale.zh : copyByLocale.en;
+    // 远端模式下资源层整块不可用：按钮灰掉并写明原因，而不是点了才报错。
+    const resourceCapability = useResourceCapability();
+    const installBlocked = resourceCapability.blocked;
     const config = useConfigStore((state) => state.config);
     const [customWorkflowOpen, setCustomWorkflowOpen] = useState(false);
     const [status, setStatus] = useState<ResourceStatus | null>(null);
@@ -437,6 +465,10 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState("");
     const [job, setJob] = useState<ResourceJob | null>(null);
+    // 装之前的清单：要下多少、盘上剩多少、差多少。默认折叠成一个提示条，
+    // 只在「装不下」或「没量到」时说话。
+    const [plan, setPlan] = useState<ResourcePlan | null>(null);
+    const [planPending, setPlanPending] = useState(false);
     const [selectedPacks, setSelectedPacks] = useState<Set<string>>(new Set());
     const [selectedOptional, setSelectedOptional] = useState<Set<string>>(new Set());
     const [expandedPacks, setExpandedPacks] = useState<Set<string>>(new Set());
@@ -581,8 +613,8 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
             "安装后验证 import sageattention 和 get_cuda_arch_versions，再重启 ComfyUI；失败请把完整报错贴给我。",
         ].join("\n");
 
-    const startInstall = async (input: { ids?: string[]; packs?: string[] }) => {
-        if (!input.ids?.length && !input.packs?.length) {
+    const startInstall = async (input: ResourceSelection) => {
+        if (!input.ids?.length && !input.packs?.length && !input.workflows?.length) {
             message.info(copy.emptyMissing);
             return;
         }
@@ -643,7 +675,28 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
         if (skippedIds.size) {
             const restIds = (input.ids || []).filter((id) => !skippedIds.has(id));
             if (!restIds.length) return;
-            nextInput = { ids: restIds };
+            nextInput = { ...input, ids: restIds };
+        }
+        // 装之前先把清单算出来：余量不足时网关会在这里给出「还差多少」，
+        // 而不是等用户点完安装、等了几分钟才在某个大文件上失败。
+        //
+        // 清单失败不阻断安装：它是**建议性**的一道门，硬门在 install 那一侧
+        // （网关同样算一遍并 409 拒绝）。用 plan 失败去拦人，等于让一次网络抖动
+        // 变成「装不了」。
+        setPlanPending(true);
+        let planned: ResourcePlan | null = null;
+        try {
+            planned = await fetchResourcePlan(nextInput);
+            setPlan(planned);
+        } catch {
+            setPlan(null);
+        } finally {
+            setPlanPending(false);
+        }
+        const disk = summarizeDisk(planned?.disk);
+        if (disk.blocked) {
+            message.error(disk.text);
+            return;
         }
         try {
             const next = await installResources(nextInput);
@@ -682,6 +735,8 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
     const recommendedMissing = status?.summary.missing || 0;
     const recommendedMissingSize = status?.summary.missingSize || 0;
     const visiblePacks = status?.packs || [];
+
+    const planPreflight = summarizeDisk(plan?.disk);
 
     const installIds = useMemo(() => {
         if (!status) return [];
@@ -820,15 +875,44 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                         <Button size="small" icon={<RefreshCw className={`size-3.5 ${refreshing ? "animate-spin" : ""}`} />} loading={refreshing} onClick={() => void load(true)}>
                             {copy.refresh}
                         </Button>
-                        <Button size="small" type="primary" icon={<Download className="size-3.5" />} disabled={!installIds.length || Boolean(job && ["running"].includes(job.status))} onClick={() => void startInstall({ ids: installIds })}>
+                        <Button size="small" type="primary" icon={<Download className="size-3.5" />} loading={planPending} disabled={installBlocked || !installIds.length || Boolean(job && ["running"].includes(job.status))} onClick={() => void startInstall({ ids: installIds })}>
                             {copy.installSelected}
                         </Button>
                     </div>
                 </div>
+                {installBlocked ? (
+                    <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] leading-4 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                        <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                        <span>{resourceCapability.reason || copy.remoteBlocked}</span>
+                    </div>
+                ) : null}
                 {status?.comfyRoot && !status.comfyReachable ? <div className="mt-2 flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400"><AlertTriangle className="size-3.5" />{copy.notReachable}</div> : null}
                 {status?.indexError ? <div className="mt-2 break-all text-[11px] text-amber-600 dark:text-amber-400"><span className="inline-flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" />{copy.indexError}</span>{status.indexError}</div> : null}
                 {!status?.indexError && status?.indexWarning ? <div className="mt-2 break-all text-[11px] text-stone-500 dark:text-stone-400"><span className="inline-flex items-center gap-1.5"><AlertTriangle className="size-3.5 shrink-0" />{copy.indexWarning}</span>{status.indexWarning}</div> : null}
                 {hardwareName && !recommendationAvailable ? <div className="mt-2 flex items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-400"><AlertTriangle className="size-3.5" />{copy.noCompatible}</div> : null}
+                {/* 装之前的三个数字。够用时整条不出现；不够时写明还差多少。 */}
+                {planPreflight.text ? (
+                    <div
+                        className={`mt-2 flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-4 ${
+                            planPreflight.tone === "danger"
+                                ? "border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300"
+                                : "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300"
+                        }`}
+                    >
+                        <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                        <span>
+                            {planPreflight.text}
+                            {planPreflight.blocked ? <span className="ml-1 font-medium">{copy.diskShortfallBlocked}</span> : null}
+                        </span>
+                    </div>
+                ) : null}
+                {plan ? (
+                    <div className="mt-1 text-[11px] text-stone-500 dark:text-stone-400">
+                        {copy.diskNeeded}: {formatShortfall(plan.disk?.requiredBytes || plan.totalBytes || 0)}
+                        {plan.disk?.checked && plan.disk?.freeBytes !== null ? `${copy.diskFree}: ${formatShortfall(plan.disk.freeBytes || 0)}` : ""}
+                        {plan.platformGaps?.length ? `${copy.diskPlatformGap}: ${plan.platformGaps.length}` : ""}
+                    </div>
+                ) : null}
             </div>
 
             {error ? <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"><XCircle className="size-3.5 shrink-0" />{error}</div> : null}
@@ -987,7 +1071,7 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                     <div className="min-w-0 flex-1">{headerBody}</div>
                                 )}
                                 {!pack.planned && packInstallIds.length ? (
-                                    <Button size="small" icon={<Download className="size-3.5" />} disabled={Boolean(job && job.status === "running")} onClick={(event) => { event.stopPropagation(); void startInstall({ ids: packInstallIds }); }}>
+                                    <Button size="small" icon={<Download className="size-3.5" />} disabled={installBlocked || Boolean(job && job.status === "running")} onClick={(event) => { event.stopPropagation(); void startInstall({ ids: packInstallIds }); }}>
                                         {copy.installPack}
                                     </Button>
                                 ) : null}
@@ -1008,16 +1092,30 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                             <div className="space-y-2">
                                                 {workflowDependencies.map((workflow, index) => {
                                                     const workflowExpanded = expandedWorkflows.has(workflow.id);
-                                                    const problemTypes = new Set((workflow.problems || []).map((problem) => problem.type));
-                                                    const restartOnly = problemTypes.size > 0 && [...problemTypes].every((type) => type === "node");
-                                                    const workflowTag = workflow.missing
-                                                        ? <Tag color="orange">{copy.missing} {workflow.missing}</Tag>
-                                                        : workflow.available
-                                                            ? <Tag color="green">{copy.workflowReady}</Tag>
-                                                            : restartOnly
-                                                                ? <Tag color="gold">{copy.workflowRestart}</Tag>
-                                                                : <Tag color="gold">{copy.workflowMismatch}</Tag>;
+                                                    // 四态徽章由网关判定：资源缺口指向安装，平台缺口指向换后端。
+                                                    const badge = availabilityBadge({ available: workflow.available, kind: workflow.kind, action: workflow.action, internal: workflow.internal, requiresBackend: workflow.requiresBackend, problems: workflow.problems });
+                                                    // 顺序在纯函数里定：内部工具优先于「缺失 N」，平台缺口同理。
+                                                    // 排错顺序的话，内部工具会渲染成橙色的「缺 N 项，去装」—— 正是要消灭的死路。
+                                                    const rowState = workflowRowState({ available: workflow.available, kind: workflow.kind, internal: workflow.internal, missing: workflow.missing, problems: workflow.problems });
+                                                    const workflowTag =
+                                                        rowState === "internal"
+                                                            ? <Tag color="gold">{copy.workflowInternal}</Tag>
+                                                            : rowState === "platform-gap"
+                                                                ? <Tag color="red">{copy.workflowPlatformGap}{badge.requirement ? ` · ${badge.requirement}` : ""}</Tag>
+                                                                : rowState === "missing"
+                                                                    ? <Tag color="orange">{copy.missing} {workflow.missing}</Tag>
+                                                                    : rowState === "available"
+                                                                        ? <Tag color="green">{copy.workflowReady}</Tag>
+                                                                        : rowState === "restart-needed"
+                                                                            ? <Tag color="gold">{copy.workflowRestart}</Tag>
+                                                                            : rowState === "resource-gap"
+                                                                                ? <Tag color="orange">{copy.workflowResourceGap}</Tag>
+                                                                                : <Tag color="gold">{copy.workflowMismatch}</Tag>;
                                                     const problemText = workflow.problems.map((problem) => problem.message).filter(Boolean).join("；");
+                                                    // 内部工具与平台缺口都不提供「安装」入口。
+                                                    const installable = workflowRowInstallable(workflow);
+                                                    const platformGap = rowState === "platform-gap";
+                                                    const internalTool = rowState === "internal";
                                                     return (
                                                         <div
                                                             key={workflow.id}
@@ -1085,9 +1183,16 @@ export function ResourceCenterPanel({ compact = false, footer }: { compact?: boo
                                                                     {!workflow.available && problemText ? (
                                                                         <div className="mt-1 text-[10px] leading-4 text-amber-600 dark:text-amber-400">{problemText}</div>
                                                                     ) : null}
-                                                                    {workflow.installIds.length ? (
+                                                                    {internalTool ? (
+                                                                        <div className="mt-2 text-[10px] leading-4 text-stone-500 dark:text-stone-400">{copy.workflowInternalHint}</div>
+                                                                    ) : platformGap ? (
+                                                                        <div className="mt-2 text-right text-[10px] font-medium text-rose-600 dark:text-rose-400">{badge.actionLabel}</div>
+                                                                    ) : installable ? (
                                                                         <div className="mt-2 flex justify-end">
-                                                                            <Button size="small" icon={<Download className="size-3.5" />} onClick={() => void startInstall({ ids: workflow.installIds })} disabled={Boolean(job && job.status === "running")}>
+                                                                            {/* 按工作流装：传 workflow id，由网关展开硬依赖。
+                                                                                传 installIds 也能装，但那条路径不表达「哪些是可选项」，
+                                                                                用户就没法顺手多装一个。 */}
+                                                                            <Button size="small" icon={<Download className="size-3.5" />} loading={planPending} onClick={() => void startInstall({ workflows: [workflow.id] })} disabled={installBlocked || Boolean(job && job.status === "running")}>
                                                                                 {copy.installWorkflow}
                                                                             </Button>
                                                                         </div>

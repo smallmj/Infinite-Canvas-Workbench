@@ -31,6 +31,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl } from "@/lib/canvas/canvas-image-data";
 import { composeImageWithAlphaMask } from "@/lib/canvas/compose-mask";
 import { fitNodeSize, nodeSizeFromRatio } from "@/lib/canvas/canvas-node-size";
+import { removeBatchImage } from "@/lib/canvas/batch-image-removal";
 import { setNodeSettingsScope } from "@/lib/canvas/node-settings-memory";
 import { captureVideoFrame, type VideoFramePosition } from "@/lib/canvas/canvas-video-frame";
 import { App, Button, Modal } from "antd";
@@ -5123,13 +5124,17 @@ function InfiniteCanvasPage() {
     );
 
     const deleteBatchImage = useCallback((nodeId: string, imageId: string) => {
-        const node = nodesRef.current.find((item) => item.id === nodeId);
-        if ((node?.metadata?.images?.length || 0) <= 2) setExpandedBatchNodeIds((current) => new Set([...current].filter((id) => id !== nodeId)));
+        if ((nodesRef.current.find((item) => item.id === nodeId)?.metadata?.images?.length || 0) <= 2) setExpandedBatchNodeIds((current) => new Set([...current].filter((id) => id !== nodeId)));
         setNodes((prev) =>
             prev.map((item) => {
                 if (item.id !== nodeId) return item;
-                const images = item.metadata?.images?.filter((image) => image.id !== imageId) || [];
-                return { ...item, metadata: { ...item.metadata, images, count: images.length, primaryImageId: item.metadata?.primaryImageId === imageId ? images[0]?.id : item.metadata?.primaryImageId } };
+                const metadata = removeBatchImage(item.metadata, imageId);
+                // Deleting the primary re-frames the node around whichever image becomes the cover.
+                const primary = metadata.primaryImageId !== item.metadata?.primaryImageId ? metadata.images?.find((image) => image.id === metadata.primaryImageId) : undefined;
+                if (!primary?.content || item.metadata?.freeResize) return { ...item, metadata };
+                const edge = Math.max(item.width, item.height);
+                const size = fitNodeSize(primary.naturalWidth, primary.naturalHeight, edge, edge);
+                return { ...item, position: { x: item.position.x + item.width / 2 - size.width / 2, y: item.position.y + item.height / 2 - size.height / 2 }, ...size, metadata };
             }),
         );
     }, []);

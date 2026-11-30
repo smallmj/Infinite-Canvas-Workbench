@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-import { deepClone, isPlainObject, nowIso, readJsonFile, slugify, truncate, writeJsonAtomic } from "./util.js";
+import { deepClone, fileBaseName, isPlainObject, nowIso, readJsonFile, slugify, truncate, writeJsonAtomic } from "./util.js";
 import { baseModelDefault, decorateEntry, findUnetLoader, listBaseModels, listModelDescriptors, resolveBaseModelFile, resolveBaseModelVariant } from "./base-models.js";
 
 const REGISTRY_FILE = "registry.json";
@@ -336,6 +336,10 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
       description: entry.description || "",
       category: entry.category || null,
       hidden: entry.hidden === true,
+      // 内部工具：保留 workflow 与注册（内部链路要 resolve 到它），但没有用户入口，
+      // 也不该被资源中心当成「装一下就好」的卡片。hidden 单独不够表达这件事——
+      // 超分卡这类工具也 hidden，可它们的缺口是真能装上的。
+      internal: entry.internal === true,
       file: entry.file,
       bindings: entry.bindings || {},
       defaults: entry.defaults || {},
@@ -345,6 +349,10 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
       defaultTier: entry.defaultTier || null,
       baseModels: entry.baseModels || null,
       lora: entry.lora || null,
+      // 平台声明（ADR 0002）是公开字段：画布与决策链都要看到「这条工作流要什么执行端」。
+      // 只表达需求，不表达「你能不能跑」——后者由 setup 对账执行端事实得出。
+      requiresBackend: entry.requiresBackend || null,
+      minMemoryGb: Number.isFinite(Number(entry.minMemoryGb)) && entry.minMemoryGb !== null ? Number(entry.minMemoryGb) : null,
       variantModes: entry.variants ? Object.keys(entry.variants) : [],
       variantLabels: entry.variantLabels || {},
       tiers: entry.tiers
@@ -424,8 +432,8 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
         if (variant) return { entry: decorateEntry(direct, variant, loaderOptions), variant };
       }
       if (config && matchedDefault && matchedDefault !== defaultFile) {
-        const variant = listBaseModels(direct, loaderOptions).find((item) => path.basename(item.file).toLowerCase() === path.basename(matchedDefault).toLowerCase());
-        return { entry: decorateEntry(direct, variant || { file: matchedDefault, label: path.basename(matchedDefault), id: "" }, loaderOptions), variant: variant || null };
+        const variant = listBaseModels(direct, loaderOptions).find((item) => fileBaseName(item.file).toLowerCase() === fileBaseName(matchedDefault).toLowerCase());
+        return { entry: decorateEntry(direct, variant || { file: matchedDefault, label: fileBaseName(matchedDefault), id: "" }, loaderOptions), variant: variant || null };
       }
       return { entry: decorateWithMainModel(direct, null, loaderOptions), variant: null };
     }

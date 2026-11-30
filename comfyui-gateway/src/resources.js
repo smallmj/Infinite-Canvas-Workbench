@@ -11,8 +11,9 @@ import { Transform } from "node:stream";
 import { findUnetLoader } from "./base-models.js";
 import { MODEL_LOADER_SPECS } from "./model-loaders.js";
 import { findSimilarModel, FUZZY_MODEL_EXTENSIONS } from "./model-match.js";
-import { collectModelRoots, clearExtraModelPathsCache } from "./model-paths.js";
+import { collectModelRoots, clearExtraModelPathsCache, desktopAppSupportDir, readDesktopSettings, resolveModelRootPlan } from "./model-paths.js";
 import { isManualModelCategory, manualCustomNodeRoots, manualModelRoots } from "./directories.js";
+import { classifyHost, selectDownloadSources } from "./resource-sources.js";
 import { nowIso, truncate, writeJsonAtomic } from "./util.js";
 
 const MODEL_DIRS = new Set(["diffusion_models", "text_encoders", "vae", "vae_approx", "loras", "checkpoints", "upscale_models", "latent_upscale_models", "vdn", "clip_vision", "clip_projections", "background_removal", "geometry_estimation", "LLM", "SEEDVR2"]);
@@ -79,6 +80,16 @@ function readJson(file) {
     } catch {
         return null;
     }
+}
+
+// 面向用户的体积文案。GB 保留一位、MB/字节不保留小数，
+// 这样「还差 11.0 GB」这种句子里不会出现无意义的精度。
+function formatByteSize(bytes) {
+    const value = Math.max(0, Number(bytes) || 0);
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+    if (value >= 1024 ** 2) return `${Math.round(value / 1024 ** 2)} MB`;
+    if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+    return `${Math.round(value)} B`;
 }
 
 function targetParts(target) {
@@ -237,6 +248,19 @@ function resolveComfyPython(config, root, { probeProcess = false } = {}) {
         if (value) candidates.push(value);
     };
     add(process.env.COMFY_PYTHON);
+    // POSIX 布局：Desktop 的实例用 <安装根>/ComfyUI/.venv，独立版另有 standalone-env。
+    // 这些路径在 Windows 上不存在，加了也不影响那边的行为。
+    const addPosix = (base) => {
+        add(path.join(base, ".venv", "bin", "python3"));
+        add(path.join(base, ".venv", "bin", "python"));
+        add(path.join(base, "venv", "bin", "python3"));
+        add(path.join(base, "venv", "bin", "python"));
+        add(path.join(base, "bin", "python3"));
+        add(path.join(base, "bin", "python"));
+        // <安装根>/standalone-env/bin/python3（Desktop 独立版）
+        add(path.join(path.dirname(base), "standalone-env", "bin", "python3"));
+        add(path.join(path.dirname(base), "standalone-env", "bin", "python"));
+    };
     const roots = [root, config.comfyDir].filter(Boolean);
     for (const base of roots) {
         add(path.join(base, "python.exe"));
@@ -254,11 +278,13 @@ function resolveComfyPython(config, root, { probeProcess = false } = {}) {
         add(path.join(base, "miniforge3", "python.exe"));
         add(path.join(base, "anaconda3", "python.exe"));
         add(pythonFromBat(path.join(base, "run_nvidia_gpu.bat")));
+        addPosix(base);
         try {
             const envs = path.join(base, "envs");
             for (const name of fs.readdirSync(envs)) {
                 add(path.join(envs, name, "python.exe"));
                 add(path.join(envs, name, "Scripts", "python.exe"));
+                add(path.join(envs, name, "bin", "python3"));
             }
         } catch {
             // 没有 conda envs 目录。
@@ -270,6 +296,7 @@ function resolveComfyPython(config, root, { probeProcess = false } = {}) {
         add(path.join(parent, "env", "python.exe"));
         add(path.join(parent, "env", "python", "python.exe"));
         add(path.join(parent, "env", "Scripts", "python.exe"));
+        add(path.join(parent, "standalone-env", "bin", "python3"));
         add(pythonFromBat(path.join(parent, "run_nvidia_gpu.bat")));
     }
     if (probeProcess) {
@@ -295,6 +322,32 @@ function normalizeSources(resource) {
         .map((source) => (typeof source === "string" ? { url: source } : source))
         .map((source) => ({ ...source, url: source?.url ? safeUrl(source.url) : "" }))
         .filter((source) => source.url || ((source.kind === "bundled" || source.kind === "bundled-dir") && source.path));
+}
+
+// 下载候选 = 按 §6.2 过滤后的源。`status()` 仍列出全部（并标注境外），
+// 但真正的网络请求只走这一份，避免「界面上看着有源、实际被静默跳过」。
+function downloadableSources(resource, allowOverseas) {
+    return selectDownloadSources(resource, { allowOverseas: Boolean(allowOverseas) });
+}
+
+/**
+ * 安装时要走的源；一个都不可用时给一句人话。
+ *
+ * 「只剩国外源」与「根本没配源」是两种完全不同的故障：前者用户只要打开开关
+ * 就能继续，所以必须点名是国外源被挡掉了，而不是报一句「没有配置下载源」。
+ */
+function installSources(resource, allowOverseas, { kind = "下载源" } = {}) {
+    const available = downloadableSources(resource, allowOverseas);
+    if (available.length) return available;
+    const all = normalizeSources(resource);
+    if (all.length && !allowOverseas) {
+        const hosts = [...new Set(all.map((source) => (source.url ? classifyHost(source.url) === "overseas" ? new URL(source.url).hostname : "" : "")).filter(Boolean))];
+        throw new Error(
+            `只有国外源，已在默认策略下跳过（${hosts.join("、") || "境外主机"}）。` +
+                `国内源不可用时可打开设置里的「允许国外源」再试。`,
+        );
+    }
+    throw new Error(`没有配置${kind}`);
 }
 
 function execFileText(file, args) {
@@ -454,7 +507,94 @@ function cudaMatches(value, expected) {
     return current === target || current.startsWith(`${target}.`);
 }
 
-export function selectPipWheelForRuntime(resource, runtime) {
+// 预编译轮的平台标签。索引里全部是 Windows/CUDA 产物，mac 上装不了——
+// 那是平台缺口，不是「缺资源」，两者对用户是两条完全不同的路。
+const WHEEL_PLATFORM_TAGS = {
+    windows: /(?:^|[-_.])(win_amd64|win32|win-arm64)(?:[-_.]|$)/i,
+    macos: /(?:^|[-_.])(macosx[_-][\w.]+|universal2|arm64)(?:[-_.]|$)/i,
+    pure: /(?:^|[-_.])(py\d*|py2\.py3)[-_]none[-_]any\.whl$/i,
+};
+
+function platformOf(runtime) {
+    if (runtime?.platform) return String(runtime.platform);
+    return process.platform;
+}
+
+function wheelPlatformTag(url) {
+    const name = String(url || "").split("/").pop() || "";
+    const file = decodeURIComponent(name).toLowerCase();
+    if (!file.endsWith(".whl")) return "unknown";
+    if (WHEEL_PLATFORM_TAGS.pure.test(file)) return "pure";
+    if (WHEEL_PLATFORM_TAGS.windows.test(file)) return "windows";
+    if (WHEEL_PLATFORM_TAGS.macos.test(file)) return "macos";
+    return "unknown";
+}
+
+/** 轮文件名里的具体平台段（win_amd64 / macosx_11_0_arm64 / any），用来说明缺口。 */
+function wheelPlatformDetail(url) {
+    const file = decodeURIComponent(String(url || "").split("/").pop() || "").toLowerCase();
+    if (!file.endsWith(".whl")) return "";
+    const parts = file.replace(/\.whl$/, "").split("-");
+    // wheel 名形如 name-version[-build]-python-abi-platform。
+    return parts.length >= 5 ? parts[parts.length - 1] : "";
+}
+
+function wheelUsable(entry, platform) {
+    const tag = wheelPlatformTag(entry?.url);
+    if (tag === "pure" || tag === "unknown") return true;
+    if (platform === "win32") return tag === "windows";
+    // darwin / linux 等非 Windows 平台：Windows 专用轮一律不可用。
+    return tag !== "windows";
+}
+
+function wheelIsCudaOnly(entry) {
+    // 带 cuda 约束的预编译轮是给 NVIDIA 显卡构建的：MPS 上没有路径。
+    if (entry?.cuda) return true;
+    return /(?:^|[-_.+])(cu\d{2,3})(?:[-_.]|$)/i.test(decodeURIComponent(String(entry?.url || "")));
+}
+
+/**
+ * 这台机器到底有没有可用的预编译轮。
+ *
+ * 返回 `null` = 有（或这条资源根本不靠预编译轮）；否则给一个**平台缺口**，
+ * 带 `kind: "platform"` 与可读原因。调用方据此把它排除出安装清单，
+ * 而不是等到 pip 报错再让用户去猜。
+ *
+ * 只对预编译轮生效：纯 Python 包（py3-none-any）在任何平台都照常。
+ */
+export function pipPlatformGap(resource, runtime = {}) {
+    const platform = platformOf(runtime);
+    if (platform === "win32") return null; // Windows 是回归基线，行为一行不改。
+    const matrix = Array.isArray(resource?.wheelMatrix) ? resource.wheelMatrix : [];
+    const legacy = resource?.wheels && typeof resource.wheels === "object" ? Object.values(resource.wheels) : [];
+    const entries = [...matrix, ...legacy.map((url) => ({ url }))].filter((entry) => entry?.url);
+    if (!entries.length) return null;
+    if (entries.some((entry) => wheelUsable(entry, platform) && !wheelIsCudaOnly(entry))) return null;
+    const usable = entries.filter((entry) => wheelUsable(entry, platform));
+    const windowsOnly = entries.filter((entry) => wheelPlatformTag(entry.url) === "windows");
+    // 细节用具体的平台段（win_amd64），比「windows」这种归类更能让用户对上号。
+    const details = [
+        ...new Set(entries.map((entry) => wheelPlatformDetail(entry.url) || wheelPlatformTag(entry.url)).filter((tag) => tag && tag !== "unknown")),
+    ];
+    if (windowsOnly.length && !usable.length) {
+        return {
+            kind: "platform",
+            reason: `只有 Windows 预编译轮（${details.join(" / ")}），当前平台 ${platform} 装不了`,
+            details,
+        };
+    }
+    if (!usable.length) {
+        return { kind: "platform", reason: `没有适配当前平台 ${platform} 的预编译轮`, details };
+    }
+    // 剩下的都是 CUDA 专属轮：即使平台标签对得上，MPS 上也没有可用实现。
+    return {
+        kind: "platform",
+        reason: `只有 CUDA 专属预编译轮（${details.join(" / ") || "cu"}），mac 的 MPS 上没有对应实现`,
+        details,
+    };
+}
+
+export function selectPipWheelForRuntime(resource, runtime, { platform = process.platform } = {}) {
     const matrix = Array.isArray(resource?.wheelMatrix) ? resource.wheelMatrix : [];
     if (!matrix.length) return null;
     for (const entry of matrix) {
@@ -462,6 +602,10 @@ export function selectPipWheelForRuntime(resource, runtime) {
         if (entry.python && !satisfiesVersion(runtime?.python, entry.python)) continue;
         if (entry.torch && !satisfiesVersion(runtime?.torch, entry.torch)) continue;
         if (entry.cuda && !cudaMatches(runtime?.cuda, entry.cuda)) continue;
+        // 平台过滤放在选轮里：CUDA 轮在 mac 上永远不该被选中，
+        // 哪怕它的 python/torch 都对得上。
+        if (!wheelUsable(entry, platform)) continue;
+        if (platform !== "win32" && wheelIsCudaOnly(entry)) continue;
         return {
             url: String(entry.url),
             size: Number(entry.size) || 0,
@@ -472,10 +616,33 @@ export function selectPipWheelForRuntime(resource, runtime) {
     return null;
 }
 
-export function createResourceManager({ config, setup, registry, logger, workflowVisibility = null, mainModels = null, hardware: hardwareOverride = null } = {}) {
-    const indexPath = path.join(config.rootDir, "resources", "index.json");
+export function createResourceManager({
+    config,
+    setup,
+    registry,
+    logger,
+    workflowVisibility = null,
+    mainModels = null,
+    hardware: hardwareOverride = null,
+    // 连接模式与「允许国外源」由网关注入；未注入时按默认（非 remote、只用国内源）处理，
+    // 这样单独使用这个模块的调用方（含测试）行为不变。
+    connectionMode = () => "",
+    allowOverseas = () => false,
+    // 平台判定必须可注入：mac 上判平台缺口、Windows 上不判，这在上层是多平台 CI 的硬要求。
+    platform = () => process.platform,
+    // 节点装后 import 复验用的解释器：执行端自己的那个。空串表示解析不到。
+    nodePython = null,
+    // 目标目录的可用字节数。注入是为了让「差多少」这件事可测：
+    // 真机上造不出一个「刚好差 11GB」的文件系统，而这条断言正是本工单的核心。
+    // 返回 null / undefined 表示测不出来（不是 0）——那样的话不许假装够。
+    freeBytes = null,
+} = {}) {
+    const indexPath = config.resourcesIndexPath || path.join(config.rootDir, "resources", "index.json");
     const indexCachePath = path.join(config.dataDir, "resources-index.json");
     const lockPath = path.join(config.dataDir, "resource-lock.json");
+    // 任务落盘（PLAN §6.5）。网关重启后靠这份文件把没装完的任务接着跑完，
+    // 只靠内存的话「下载中断后能续」这件事要等用户再点一次安装才成立。
+    const jobsPath = config.resourceJobsPath || path.join(config.dataDir, "resource-jobs.json");
     const jobs = new Map();
     const inventoryCache = new Map();
     let index = null;
@@ -498,8 +665,44 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         return resolveComfyPython(config, root);
     }
 
+    // 装后 import 复验要用执行端自己的解释器：它才是将要加载这个节点的那个 Python。
+    // 允许注入（测试与上层复用），否则按本机布局解析。
+    function executorPython(root = comfyRoot()) {
+        if (nodePython) {
+            const injected = typeof nodePython === "function" ? nodePython() : nodePython;
+            if (injected !== null && injected !== undefined) return String(injected);
+        }
+        return comfyPython(root);
+    }
+
     function comfyPythonForBake(root = comfyRoot()) {
         return resolveComfyPython(config, root, { probeProcess: true });
+    }
+
+    // 写入前的可写性预检。
+    //
+    // 为什么不能只靠后面 fsp.mkdir / rename 的报错：mac 上的 TCC 与只读挂载会让
+    // 写入在**很深的地方**才失败（.part 打开时 EACCES），用户看到的是
+    // 「permission denied + 一个临时文件路径」，既看不懂也不知道该改哪里。
+    // 这里先在目标目录真的写一个探针文件，把失败翻译成一句人话。
+    async function assertWritable(dir) {
+        const probe = path.join(dir, `.icw-write-probe-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+        try {
+            await fsp.mkdir(dir, { recursive: true });
+            await fsp.writeFile(probe, "1", "utf8");
+            await fsp.unlink(probe);
+        } catch (error) {
+            await fsp.unlink(probe).catch(() => {});
+            const hint =
+                error?.code === "EACCES" || error?.code === "EPERM"
+                    ? "目录不可写（只读挂载、权限不足，或系统隐私保护挡住了这个位置）。"
+                    : error?.code === "EROFS"
+                      ? "目录位于只读文件系统。"
+                      : "无法写入目标目录。";
+            const wrapped = new Error(`目标目录不可写：${dir}。${hint}`);
+            wrapped.hint = `请确认这个目录的权限，或在设置里把它换成一个可写的模型目录。原始错误：${error?.code || ""} ${error?.message || ""}`.trim();
+            throw wrapped;
+        }
     }
 
     function canWrite(dir) {
@@ -511,8 +714,40 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
     }
 
+    function desktopContext() {
+        // Desktop 的配置只读：我们不写、不改、不迁移它的 settings.json 与 instance-model-paths。
+        // 位置默认按平台标准目录推；配了 desktopSupportDir 就以它为准（非标准安装）。
+        const appSupportDir = config.desktopSupportDir || desktopAppSupportDir();
+        if (!appSupportDir) return null;
+        const settingsFile = path.join(appSupportDir, "settings.json");
+        return {
+            appSupportDir,
+            desktopSettingsFile: settingsFile,
+            desktopSettings: readDesktopSettings(settingsFile),
+        };
+    }
+
+    function modelRootPlan(dir, root = comfyRoot()) {
+        return resolveModelRootPlan({
+            dir,
+            mode: connectionMode?.() || "",
+            explicitRoots: manualRootsFor(dir),
+            folderPaths: setup?.folderPaths?.() || {},
+            comfyRoot: root,
+            comfyDir: config.comfyDir,
+            ...(desktopContext() || {}),
+        });
+    }
+
     function modelRoots(dir, root = comfyRoot()) {
-        return collectModelRoots({ dir, folderPaths: setup?.folderPaths?.() || {}, comfyDir: config.comfyDir, comfyRoot: root });
+        return collectModelRoots({
+            dir,
+            folderPaths: setup?.folderPaths?.() || {},
+            comfyDir: config.comfyDir,
+            comfyRoot: root,
+            explicitRoots: manualRootsFor(dir),
+            desktop: desktopContext(),
+        });
     }
 
     function manualRootsFor(dir) {
@@ -537,6 +772,28 @@ export function createResourceManager({ config, setup, registry, logger, workflo
 
     function normalizeRelName(value) {
         return String(value || "").replace(/\\/g, "/").replace(/^\.?\//, "").trim().toLowerCase();
+    }
+
+    // 「这个名字对应的文件在磁盘上吗？」
+    //
+    // 清单（目录扫描结果 + 执行端 loader 上报的名字）只是**相对路径的来源**，
+    // 从不是「存在」的证据：目录扫描有 5 秒缓存，而执行端的 loader 列表在它自己
+    // 重启前根本不刷新。删掉文件后两者都还会报旧名字，把它们的名字直接当成
+    // 「已安装」就会在删除后立刻点安装时报「资源已齐全」却什么也没下（#15）。
+    // 所以凡是要判「存在」的地方，一律回到磁盘 stat 一次。
+    function locateOnDisk(dir, root, relOrAbs) {
+        const raw = String(relOrAbs || "").replace(/\\/g, "/").replace(/^\.?\//, "");
+        if (!raw) return null;
+        const candidates = path.isAbsolute(raw) ? [raw] : modelRoots(dir, root).map((base) => path.join(base, raw));
+        for (const candidate of candidates) {
+            if (!isFile(candidate)) continue;
+            try {
+                return { abs: candidate, size: fs.statSync(candidate).size };
+            } catch {
+                // 读不到就当作不存在：判定要继续往下走，不能因此报已安装。
+            }
+        }
+        return null;
     }
 
     // ComfyUI 的 loader 只给相对文件名；用户可能放在子目录或重命名。这里把
@@ -662,12 +919,39 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const inventory = inventoryFor(dir, root);
         const exact = inventory.filter((item) => item.rel === wanted);
         const byBase = inventory.filter((item) => (item.rel.split("/").pop() || item.rel) === wantedBase);
-        const choose = (items) => items.find((item) => sameSize(item)) || null;
+        // 清单是「扫描那一刻」的快照：它带 5 秒缓存，而执行端自己的 loader 列表在重启前
+        // 根本不会刷新。文件被删除后清单里仍有旧条目，先前的实现据此判「已安装」，
+        // 于是删掉文件立刻点安装会报「资源已齐全」却什么都没下（#15）。
+        // 所以清单只用来提供相对路径/别名，是否真的存在一律回到磁盘上确认。
+        const roots = modelRoots(dir, root);
+        const onDisk = (item) => {
+            if (!item) return null;
+            // 缓存里记下的绝对路径可能已经失效（文件被删/移走），不能因此就断定没有：
+            // 同名文件可能还在别的模型根里，所以退回按相对路径在所有根下找一遍。
+            const candidates = [...new Set([item.abs, ...roots.map((base) => path.join(base, item.rel))].filter(Boolean))];
+            const abs = candidates.find((candidate) => isFile(candidate));
+            if (!abs) return null;
+            let size = 0;
+            try {
+                size = fs.statSync(abs).size;
+            } catch {
+                return null;
+            }
+            return { ...item, abs, size };
+        };
+        const choose = (items) => {
+            for (const item of items) {
+                const checked = onDisk(item);
+                // 体积也以磁盘为准：缓存里的 size 可能来自被替换掉的旧文件。
+                if (checked && sameSize(checked)) return checked;
+            }
+            return null;
+        };
         let found = choose(exact) || choose(byBase);
         let matchedBy = found ? (found.rel === wanted ? "path" : "name") : "";
         let mismatch = "";
         if (!found) {
-            const nameCandidate = exact[0] || byBase[0];
+            const nameCandidate = onDisk(exact[0]) || onDisk(byBase[0]);
             if (nameCandidate) {
                 found = nameCandidate;
                 matchedBy = nameCandidate.rel === wanted ? "path" : "name";
@@ -677,9 +961,10 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             }
         }
         if (!found && expectedSize > 0) {
-            const bySize = inventory.filter((item) => item.size === expectedSize && item.size > 0);
-            if (bySize.length === 1) {
-                found = bySize[0];
+            // 先按缓存体积筛，再逐个落盘确认；只有唯一候选才认，仍然要求真实存在。
+            const sized = inventory.filter((item) => item.size === expectedSize && item.size > 0).map(onDisk).filter(Boolean);
+            if (sized.length === 1) {
+                found = sized[0];
                 matchedBy = "size";
             }
         }
@@ -692,8 +977,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                 const similar = findSimilarModel(wantedBase, inventory.map((item) => item.rel));
                 if (similar.file) {
                     const candidate = inventory.find((item) => item.rel === similar.file);
-                    if (candidate) {
-                        found = candidate;
+                    const checked = candidate ? onDisk(candidate) : null;
+                    if (checked) {
+                        found = checked;
                         matchedBy = "similar";
                         similarScore = similar.score;
                     }
@@ -747,6 +1033,10 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
         // 显式配置无效时不得从 folder_paths 或别的安装兜底写入。
         if (!root && String(config.comfyDir || "").trim()) throw new Error(`配置的 ComfyUI 目录无效：${config.comfyDir}（缺少 main.py / models / custom_nodes）`);
+        // 解析出的落点必须与这个实例**实际在扫**的目录一致（#14）。
+        // 不一致时按顺序硬写会把权重放进一个谁都看不见的目录，所以宁可在这里停下并说明。
+        const plan = modelRootPlan(dir, root);
+        if (plan.source === "desktop-mismatch") throw new Error(plan.reason);
         const writable = modelRoots(dir, root).find((entry) => isDir(entry) && canWrite(entry));
         if (writable) return path.join(writable, file);
         if (root) return path.join(root, "models", dir, file);
@@ -1146,8 +1436,12 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         // 用户显式「自选替换」是基本功能：无论自动结果是精确、同名、体积还是相似，
         // 只要用户选过就以用户选择为准；自动匹配只在没有自选时生效。
         const alias = isPip || isNode ? null : resourceAliasFor(resource);
-        const match = alias
-            ? { present: true, path: "", rel: alias.to, size: 0, matchedBy: "alias", mismatch: "" }
+        // 别名同样可能是从执行端的**陈旧** loader 快照里解析出来的名字（用户选过的那个
+        // 文件被删掉后，loader 不重启就还在列表里）。别名只决定「用哪个文件名」，
+        // 到底在不在仍以磁盘为准——否则删完立刻装会报「已齐全」却什么都没装（#15）。
+        const aliasFile = alias ? locateOnDisk(dir, root, alias.to) : null;
+        const match = alias && aliasFile
+            ? { present: true, path: aliasFile.abs, rel: alias.to, size: aliasFile.size, matchedBy: "alias", mismatch: "" }
             : isPip
               ? { present: Boolean(pip.present), path: "", rel: "", size: 0, matchedBy: pip.present ? "python" : "", mismatch: "" }
               : isNode
@@ -1187,13 +1481,18 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             if (!root) return true;
             return !resourceMatch(dependency, root).present;
         }) : [];
-        const status = isBake
-            ? (exists ? "present" : missingRequires.length ? "blocked" : "missing")
-            : isNode
-              ? exists ? "present" : "missing"
-              : exists
-                ? "present"
-                : "missing";
+        // 平台缺口优先于「缺资源」：装了也跑不了的东西不该出现在待装清单里，
+        // 也不该被算进 missing 让用户以为重试有救。
+        const gap = isPip && !exists ? pipPlatformGap(resource, { platform: platform() }) : null;
+        const status = gap
+            ? "platform-gap"
+            : isBake
+              ? (exists ? "present" : missingRequires.length ? "blocked" : "missing")
+              : isNode
+                ? exists ? "present" : "missing"
+                : exists
+                  ? "present"
+                  : "missing";
         const installed = lock.installed?.[resource.id] || null;
         return {
             id: resource.id,
@@ -1205,14 +1504,25 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             license: resource.license || "",
             note: resource.note || "",
             sources: (() => {
-                const sources = normalizeSources(resource);
-                return resource.bundleDir ? [{ kind: "bundled-dir", path: resource.bundleDir, label: "内置目录" }, ...sources] : sources;
+                // 列全，但把「会/不会被真正请求」标出来：用户看到清单与开关的关系才解释得通。
+                const sources = normalizeSources(resource).map((source) => ({
+                    ...source,
+                    overseas: source.url ? classifyHost(source.url) === "overseas" : false,
+                }));
+                return resource.bundleDir ? [{ kind: "bundled-dir", path: resource.bundleDir, label: "内置目录", overseas: false }, ...sources] : sources;
             })(),
+            // 一个可下载的候选都没有时，原因要么是没配源、要么是只剩国外源被挡掉了。
+            sourcesAvailable: downloadableSources(resource, allowOverseas?.()).length,
+            overseasBlocked:
+                !downloadableSources(resource, allowOverseas?.()).length &&
+                normalizeSources(resource).some((source) => source.url && classifyHost(source.url) === "overseas"),
             requires: resource.requires || [],
             builder: resource.builder || null,
             downloadable: resource.downloadable !== false && !isRetiredResourceId(resource.id),
             status,
             present: status === "present",
+            // 平台缺口与资源缺口在接口上分开：前者装不上，后者装得上。
+            platformGap: gap ? { kind: gap.kind, reason: gap.reason, details: gap.details || [] } : undefined,
             registered,
             exists,
             matchedFile: match.rel || "",
@@ -1378,6 +1688,12 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                     reasons.push(`资源索引缺少 ${id}`);
                     continue;
                 }
+                if (isPlatformGap(item)) {
+                    // 平台缺口如实说成「这台机器装不了」，不能混进「缺资源」。
+                    missingResources.push({ id, label: item.label, platformGap: item.platformGap });
+                    reasons.push(`${item.label}：${item.platformGap?.reason || "当前平台不可用"}`);
+                    continue;
+                }
                 if (item.status !== "present") {
                     missingResources.push({ id, label: item.label });
                     reasons.push(item.pipReason || `缺少 ${item.label}`);
@@ -1400,6 +1716,16 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             };
         }
         return { packId: "prompt-local", comfyReachable: reachable, engines };
+    }
+
+    // 「还差东西」与「装了也没用」是两件事。平台缺口不进待装清单、不算进
+    // missing 计数、也不进 installIds——否则用户会一直点一个注定失败的按钮。
+    function needsInstall(item) {
+        return Boolean(item) && item.status !== "present" && item.status !== "platform-gap";
+    }
+
+    function isPlatformGap(item) {
+        return Boolean(item) && item.status === "platform-gap";
     }
 
     function status() {
@@ -1437,30 +1763,39 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             const optionalIds = new Set(optionalResourceIds);
             const requiredItems = items.filter((item) => !optionalIds.has(item.id));
             const optionalItems = items.filter((item) => optionalIds.has(item.id));
-            const requiredMissing = requiredItems.filter((item) => item.status !== "present");
-            const optionalMissing = optionalItems.filter((item) => item.status !== "present");
+            const requiredMissing = requiredItems.filter(needsInstall);
+            const optionalMissing = optionalItems.filter(needsInstall);
             const workflowDependencies = Object.entries(pack.workflowDependencies || {})
                 // 退休资源按实际依赖识别：VDN Stage 和角色替换 LoRA 都不再作为安装入口。
                 .filter(([, dependencyIds]) => !(dependencyIds || []).some(isRetiredResourceId))
                 .map(([workflowId, dependencyIds]) => {
                 const dependencyItems = dependencyIds.map((id) => byId.get(id)).filter(Boolean);
-                const missingItems = dependencyItems.filter((item) => item.status !== "present");
+                const missingItems = dependencyItems.filter(needsInstall);
                 const installIds = new Set();
                 for (const item of missingItems) {
                     installIds.add(item.id);
                     if (item.type === "bake") {
                         for (const requiredId of item.requires || []) {
                             const required = byId.get(requiredId);
-                            if (required && required.status !== "present") installIds.add(requiredId);
+                            if (needsInstall(required)) installIds.add(requiredId);
                         }
                     }
                 }
                 const availability = setup?.workflowStatus?.(workflowId) || { available: true, problems: [] };
                 const entry = registry?.resolve?.(workflowId);
+                // 内部工具（3D 场景链的接缝修复这类）缺的东西没有可安装来源：
+                // 它的行可以留（资源中心要知道谁依赖了什么），但绝不给安装入口 ——
+                // 一个点了注定失败的按钮比没有按钮更糟。
+                const internal = entry?.internal === true || availability.kind === "internal";
                 return {
                     id: workflowId,
                     label: entry?.label || entry?.name || workflowId,
                     available: availability.available !== false,
+                    // 四态透到资源卡：平台缺口要把「安装」按钮换成「换后端」，两者不能共用一套动作。
+                    kind: internal ? "internal" : availability.kind || null,
+                    action: internal ? null : availability.action ?? null,
+                    internal,
+                    requiresBackend: entry?.requiresBackend || null,
                     enabled: !workflowVisibility?.isHidden?.(workflowId),
                     modelVisible: entry?.hidden !== true,
                     variantLabels: entry?.variantLabels || {},
@@ -1470,13 +1805,13 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                     resources: dependencyItems,
                     missing: missingItems.length,
                     missingSize: missingItems.reduce((sum, item) => sum + (item.size || 0), 0),
-                    installIds: [...installIds].filter((id) => byId.get(id)?.status !== "present"),
+                    installIds: internal ? [] : [...installIds].filter((id) => needsInstall(byId.get(id))),
                 };
             });
             const workflowMissingMap = new Map();
             for (const workflow of workflowDependencies) {
                 for (const item of workflow.resources) {
-                    if (item.status !== "present") workflowMissingMap.set(item.id, item);
+                    if (needsInstall(item)) workflowMissingMap.set(item.id, item);
                 }
             }
             const workflowMissing = workflowMissingMap;
@@ -1616,7 +1951,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                 const variant = pack.variants.find((item) => item.id === pack.recommendedVariant);
                 if (!variant) continue;
                 const requiredItems = variant.requiredIds.map((id) => byId.get(id)).filter(Boolean);
-                const requiredMissing = requiredItems.filter((item) => item.status !== "present");
+                const requiredMissing = requiredItems.filter(needsInstall);
                 pack.requiredItems = requiredItems;
                 pack.requiredIds = requiredItems.map((item) => item.id);
                 pack.total = requiredItems.length;
@@ -1641,11 +1976,11 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             for (const item of pack.resources || []) workflowResourceIds.add(item.id);
         }
         const workflowResources = resources.filter((item) => workflowResourceIds.has(item.id));
-        const workflowMissing = workflowResources.filter((item) => item.status !== "present");
+        const workflowMissing = workflowResources.filter(needsInstall);
         const recommendedPacks = packs.filter((pack) => pack.recommended);
         const recommendedIds = new Set(recommendedPacks.flatMap((pack) => pack.requiredIds || pack.resourceIds));
         const recommendedResources = resources.filter((resource) => recommendedIds.has(resource.id));
-        const recommendedMissing = recommendedResources.filter((resource) => resource.status !== "present");
+        const recommendedMissing = recommendedResources.filter(needsInstall);
         return {
             ok: true,
             loadedAt,
@@ -1661,6 +1996,28 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                 for (const dir of MODEL_DIRS) {
                     const roots = modelRoots(dir, root).filter(isDir);
                     if (roots.length) map[dir] = roots;
+                }
+                return map;
+            })(),
+            // 落点与「实例实际在扫的目录」是否一致，逐类别给出来（#14）。
+            // 不一致的类别不会给出任何落点（roots 为空），并在 reason 里写清两个目录，
+            // 这样界面能把「为什么这个类别装不了」直接说明白，而不是等安装时才失败。
+            rootPlans: (() => {
+                const map = {};
+                for (const dir of MODEL_DIRS) {
+                    try {
+                        const plan = modelRootPlan(dir, root);
+                        map[dir] = {
+                            source: plan.source,
+                            reason: plan.reason,
+                            roots: plan.roots,
+                            consistent: plan.consistent === undefined ? null : plan.consistent,
+                            declaredRoots: plan.declaredRoots || [],
+                            liveRoots: plan.liveRoots || [],
+                        };
+                    } catch (error) {
+                        map[dir] = { source: "unresolved", reason: error.message, roots: [], consistent: false, declaredRoots: [], liveRoots: [] };
+                    }
                 }
                 return map;
             })(),
@@ -1723,6 +2080,10 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             path: item.path || "",
             restartRequired: Boolean(item.restartRequired),
             skipped: item.skipped,
+            // 节点装了以后到底能不能加载，是用户最需要知道的那一句。
+            importChecked: Boolean(item.importChecked),
+            message: item.message || "",
+            platformGap: item.platformGap || undefined,
         }));
         const known = items.filter((item) => item.size > 0 && item.status !== "skipped");
         const totalBytes = known.reduce((sum, item) => sum + item.size, 0);
@@ -1735,6 +2096,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             createdAt: job.createdAt,
             updatedAt: job.updatedAt,
             items,
+            platformGaps: job.platformGaps || [],
             completed: finished,
             total: items.length,
             progress: totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : items.length ? Math.round((finished / items.length) * 100) : 100,
@@ -1746,11 +2108,191 @@ export function createResourceManager({ config, setup, registry, logger, workflo
     function updateJob(job) {
         job.updatedAt = nowIso();
         job.restartRequired = Boolean(job.items?.some((item) => item.restartRequired));
+        // 任务级平台缺口 = 开任务时就被挡在门外的那批（platformGaps）+ 跑到一半
+        // 发现「装上了但加载不了」而回滚的那批（item.platformGap）。
+        // 两者对用户是同一句话：这台机器跑不了它，重试没有意义。
+        const skipped = (job.skippedPlatformGaps || []).map((entry) => ({ ...entry, kind: "platform" }));
+        const fromItems = (job.items || [])
+            .filter((item) => item.platformGap)
+            .map((item) => ({
+                id: item.id,
+                label: item.label || item.id,
+                kind: item.platformGap.kind || "platform",
+                reason: item.platformGap.reason || item.error || "",
+                hint: item.hint || "",
+                rolledBack: item.status === "error",
+            }));
+        const merged = new Map();
+        for (const entry of [...skipped, ...fromItems]) merged.set(entry.id, entry);
+        job.platformGaps = [...merged.values()];
         jobs.set(job.id, job);
         while (jobs.size > JOB_LIMIT) {
             const oldest = [...jobs.keys()].find((id) => jobs.get(id)?.status !== "running");
             if (!oldest) break;
             jobs.delete(oldest);
+        }
+        persistJobs();
+    }
+
+    // ---- 任务落盘 ----------------------------------------------------------
+    //
+    // 存什么：恢复一个任务**只需要**五件事——它要装哪些资源、每项到了哪一步、
+    // 已经下了多少字节、什么时候建的、最后是什么状态。所以磁盘上就存这些，
+    // 不存 controllers / AbortController 这类只属于当前进程的东西。
+    //
+    // 不存什么：`job` 对象本身（含 Map 与 signal）不能序列化，一旦整份写盘就会
+    // 在重启后读出半截结构，反而更难排查。这里做的是显式的白名单投影。
+
+    function persistedJob(job) {
+        return {
+            id: job.id,
+            status: job.status,
+            message: job.message || "",
+            error: job.error || "",
+            createdAt: job.createdAt,
+            updatedAt: job.updatedAt,
+            // 恢复时要按同一组 id 重新选一次资源：索引可能在重启期间换过版本，
+            // 重放字符串 id 让 selectResources 做它本来就在做的依赖闭包与退休过滤。
+            ids: Array.isArray(job.request?.ids) ? job.request.ids : job.items.map((item) => item.id),
+            packs: Array.isArray(job.request?.packs) ? job.request.packs : [],
+            workflows: Array.isArray(job.request?.workflows) ? job.request.workflows : [],
+            optionalIds: Array.isArray(job.request?.optionalIds) ? job.request.optionalIds : [],
+            items: (job.items || []).map((item) => ({
+                id: item.id,
+                label: item.label || item.id,
+                type: item.type || "model",
+                status: item.status,
+                bytes: Number(item.bytes) || 0,
+                size: Number(item.size) || 0,
+                source: item.source || null,
+                error: item.error || "",
+                hint: item.hint || "",
+                path: item.path || "",
+                skipped: Boolean(item.skipped),
+                restartRequired: Boolean(item.restartRequired),
+                importChecked: Boolean(item.importChecked),
+                platformGap: item.platformGap || undefined,
+            })),
+            platformGaps: job.platformGaps || [],
+            skippedPlatformGaps: job.skippedPlatformGaps || [],
+        };
+    }
+
+    // 直接排进 writeJsonAtomic 的串行队列，不用定时器合并。
+    //
+    // 这里刻意不延迟：延迟写会在「任务刚好结束、用户刚好关掉网关」时留下一个
+    // 待触发的定时器，而它随后会用 mkdir 把已经删掉的目录重新变出来
+    // （测试清理与真实的目录迁移都会撞上这个形状）。进度更新本身已经被
+    // 下载侧的 250ms 节流过，直接排队的写频率是可接受的。
+    // 同步写。
+    //
+    // 这里用同步写不是偷懒：任务落盘的全部价值在于「进程被杀掉的那一刻，磁盘上
+    // 的记录是对的」。异步写会让「中断」与「落盘」之间出现一个窗口，窗口里被杀
+    // 就等于什么都没存；而这份 JSON 只有几 KB、写入频率被下载侧的 250ms 节流，
+    // 同步写一次是微秒级的事。代价明确且远小于「记录丢了」。
+    function persistJobs() {
+        const dir = path.dirname(jobsPath);
+        // dataDir 归 config 所有（网关启动时就建好了），这里不替它造目录：
+        // 一旦允许 mkdir，一个收尾中的写入就会把「刚被清理掉的目录」重新变出来。
+        if (!fs.existsSync(dir)) return;
+        const payload = { version: 1, updatedAt: nowIso(), jobs: [...jobs.values()].map((job) => persistedJob(job)) };
+        const temp = `${jobsPath}.${process.pid}.tmp`;
+        try {
+            fs.writeFileSync(temp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+            fs.renameSync(temp, jobsPath);
+        } catch (error) {
+            try {
+                fs.rmSync(temp, { force: true });
+            } catch {
+                /* 临时文件清不掉不影响主流程 */
+            }
+            logger?.warn?.(`任务落盘失败：${error.message}`);
+        }
+    }
+
+    function loadPersistedJobs() {
+        const data = readJson(jobsPath);
+        if (!data || data.version !== 1 || !Array.isArray(data.jobs)) return [];
+        return data.jobs.filter((entry) => entry && typeof entry.id === "string" && Array.isArray(entry.items));
+    }
+
+    // 启动时把上次没跑完的任务接着跑。
+    //
+    // 三类记录分别处理：
+    //   - 终态（done/error/canceled）：只恢复成可读的记录，不再执行；
+    //   - running：重建 job 并对仍是 queued 的项重新排队，从 .part 续下；
+    //   - 引用的资源已不在索引里：直接判 error 并写明原因——不能让它永远 running，
+    //     那既会让界面一直转圈，也会一直占着单飞锁。
+    async function resumePersistedJobs() {
+        const stored = loadPersistedJobs();
+        if (!stored.length) return;
+        for (const entry of stored) {
+            if (jobs.has(entry.id)) continue;
+            const job = {
+                id: entry.id,
+                status: entry.status,
+                message: entry.message || "",
+                createdAt: entry.createdAt || nowIso(),
+                updatedAt: entry.updatedAt || nowIso(),
+                error: entry.error || "",
+                request: {
+                    ids: entry.ids || [],
+                    packs: entry.packs || [],
+                    workflows: entry.workflows || [],
+                    optionalIds: entry.optionalIds || [],
+                },
+                items: (entry.items || []).map((item) => ({ ...item })),
+                platformGaps: entry.platformGaps || [],
+                skippedPlatformGaps: entry.skippedPlatformGaps || [],
+                controllers: new Map(),
+            };
+            jobs.set(job.id, job);
+            if (job.status !== "running") continue;
+            const unfinished = job.items.filter((item) => item.status !== "done" && item.status !== "skipped");
+            if (!unfinished.length) {
+                job.status = "done";
+                job.message = "资源已就绪";
+                continue;
+            }
+            // 已经装好的项不再重下；剩下的回到队列，落点重算（索引可能变过）。
+            const runnable = [];
+            const unknown = [];
+            for (const item of unfinished) {
+                const resource = resourceById(item.id);
+                if (!resource) {
+                    unknown.push(item);
+                    continue;
+                }
+                item.status = "queued";
+                item.error = "";
+                runnable.push(item);
+            }
+            for (const item of unknown) {
+                item.status = "error";
+                item.error = "这个资源已经不在当前资源索引里，无法续传；请重新扫描后再次安装。";
+            }
+            if (!runnable.length) {
+                job.status = "error";
+                job.message = "上次的安装无法续传：索引已变化";
+                job.error = "所有未完成的资源都不在当前索引里";
+                continue;
+            }
+            job.status = "running";
+            job.message = `继续上次未完成的安装（${runnable.length} 项）`;
+            logger?.info?.(`恢复未完成的资源安装 ${job.id}：${runnable.length} 项`);
+            // 真实重启后的第一件事就是续下：不占用 activeJob 的互斥语义之外的路径，
+            // 但也绝不能让两个恢复任务并行。
+            if (activeJob) continue;
+            activeJob = job;
+            void runJob(job)
+                .catch((error) => {
+                    job.status = "error";
+                    job.error = truncate(error.message || String(error), 500);
+                    updateJob(job);
+                })
+                .finally(() => {
+                    if (activeJob === job) activeJob = null;
+                });
         }
     }
 
@@ -1831,15 +2373,54 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         return problems;
     }
 
-    function selectResources({ ids = [], packs = [] } = {}) {
-        const selected = new Set();
+    // 一个工作流 id 背后的功能包与硬依赖。
+    //
+    // 用户的入口是「工作流」，功能的单位是「包」。两者必须能对上：
+    // 包里的 workflowDependencies 就是那个对应关系；只在 pack.workflows 里
+    // 出现、没有依赖条目的工作流，退化成「这个包除可选资源以外的全部资源」。
+    function workflowSelection(workflowId) {
+        const id = String(workflowId || "");
+        const found = { pack: null, required: [], optional: [] };
+        for (const pack of index?.packs || []) {
+            if (!pack || typeof pack !== "object") continue;
+            const deps = pack.workflowDependencies || {};
+            const declared = Object.prototype.hasOwnProperty.call(deps, id);
+            const listed = Array.isArray(pack.workflows) && pack.workflows.includes(id);
+            if (!declared && !listed) continue;
+            found.pack = pack;
+            const optional = new Set((pack.optionalResources || []).filter((entry) => !isRetiredResourceId(entry)));
+            const ids = declared
+                ? (deps[id] || [])
+                : // 没有依赖声明：按包内容取，可选资源仍要用户自己勾。
+                  (pack.resources || []).filter((entry) => !optional.has(entry));
+            found.required = ids.filter((entry) => !isRetiredResourceId(entry));
+            found.optional = [...optional];
+            break;
+        }
+        return found;
+    }
+
+    /**
+     * 一次选择的完整展开结果。
+     *
+     * 与 `selectResources` 的差别只在**分组**：同一个资源可能既是某个工作流的
+     * 硬依赖、又出现在某个包的可选清单里。分组的口径是「对这次选择而言」——
+     * 硬依赖永远算 required（可选被硬依赖了就不再可选），剩下的才算 optional。
+     */
+    function resolveSelection({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
+        const required = new Set();
         const add = (id) => {
             const resource = resourceById(id);
             if (!resource) throw new Error(`资源不存在：${id}`);
-            selected.add(id);
+            required.add(String(id));
             for (const dependency of resource.requires || []) add(dependency);
         };
         for (const id of ids) add(String(id));
+        for (const workflowId of workflows) {
+            const found = workflowSelection(workflowId);
+            if (!found.pack) throw new Error(`工作流不存在或没有声明资源依赖：${workflowId}`);
+            for (const id of found.required) add(id);
+        }
         for (const packId of packs) {
             const pack = index?.packs?.find((item) => item.id === packId);
             if (!pack) throw new Error(`功能包不存在：${packId}`);
@@ -1848,6 +2429,31 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                 if (isRetiredResourceId(id)) continue;
                 add(id);
             }
+        }
+        // 可选集合：本次涉及的工作流/包声明出来的可选资源，减去已经是硬依赖的那些。
+        const optional = new Set();
+        const packsInvolved = new Set();
+        for (const workflowId of workflows) {
+            const found = workflowSelection(workflowId);
+            if (found.pack) packsInvolved.add(found.pack.id);
+        }
+        for (const packId of packs) packsInvolved.add(String(packId));
+        for (const packId of packsInvolved) {
+            const pack = index?.packs?.find((item) => item.id === packId);
+            for (const id of pack?.optionalResources || []) {
+                if (isRetiredResourceId(id)) continue;
+                if (required.has(String(id))) continue;
+                optional.add(String(id));
+            }
+        }
+        // 用户勾了的可选资源：进安装清单，但**分组仍是可选**——
+        // 把它改判成硬依赖会让界面显示「这个工作流必须装它」，那是错的。
+        const requestedOptional = new Set();
+        for (const id of optionalIds) {
+            if (!resourceById(id)) throw new Error(`资源不存在：${id}`);
+            requestedOptional.add(String(id));
+            optional.delete(String(id));
+            for (const dependency of resourceById(id).requires || []) add(dependency);
         }
         // Dependencies first so bake jobs can run after their inputs.
         const ordered = [];
@@ -1859,8 +2465,21 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             for (const dependency of resource?.requires || []) visit(dependency);
             ordered.push(resource);
         };
-        for (const id of selected) visit(id);
-        return ordered;
+        for (const id of required) visit(id);
+        for (const id of requestedOptional) visit(id);
+        const optionalList = [...optional].filter((id) => resourceById(id) && !required.has(id) && !requestedOptional.has(id));
+        return {
+            requiredIds: [...required].filter((id) => resourceById(id)),
+            optionalIds: optionalList,
+            requestedOptionalIds: [...requestedOptional],
+            // plan 要展示全部（含默认不选的可选）；install 只跑 required + 勾选的。
+            displayOrdered: [...ordered, ...optionalList.map((id) => resourceById(id)).filter(Boolean)],
+            ordered,
+        };
+    }
+
+    function selectResources(options = {}) {
+        return resolveSelection(options).ordered;
     }
 
     function throwIfCanceled(signal) {
@@ -1986,13 +2605,22 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const repaired = await repairUnderscoredTarget(resource, root, target, jobItem, signal);
         if (repaired) return;
         const part = `${target}.part`;
-        await fsp.mkdir(path.dirname(target), { recursive: true });
-        const sources = normalizeSources(resource);
-        if (!sources.length) throw new Error("没有配置下载源");
+        // 先确认能写，再谈下载：不要在拉了几百 MB 之后才在 .part 打开时炸。
+        await assertWritable(path.dirname(target));
+        const sources = installSources(resource, allowOverseas?.());
         if (resource.size) {
+            // 与开任务前的预检同一套口径（同一个系数、同一种说法）：
+            // 两处不一致会让用户先看到「够」再看到「不够」。
             const free = await fsp.statfs(path.dirname(target)).catch(() => null);
-            if (free && free.bavail * free.bsize < resource.size * 1.05) {
-                throw new Error(`磁盘空间不足：需要约 ${(resource.size / 1024 ** 3).toFixed(1)}GB`);
+            const need = Math.round(Number(resource.size) * DISK_SAFETY_FACTOR);
+            if (free && free.bavail * free.bsize < need) {
+                const shortfall = need - Math.round(free.bavail * free.bsize);
+                const error = new Error(
+                    `磁盘空间不足：这个文件要 ${formatByteSize(resource.size)}（盘上需 ${formatByteSize(need)}），` +
+                        `目标盘只剩 ${formatByteSize(free.bavail * free.bsize)}，还差 ${formatByteSize(shortfall)}。`,
+                );
+                error.code = "insufficient_disk_space";
+                throw error;
             }
         }
         let lastError = null;
@@ -2113,6 +2741,113 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
     }
 
+    /**
+     * 用**执行端自己的解释器**把刚装好的节点真的 import 一遍。
+     *
+     * 「装上了」不等于「加载得动」：节点里写了 CUDA 专属 import、或者依赖没装，
+     * 都要到下一次 ComfyUI 启动才炸，那时用户已经以为装好了。所以装完就验。
+     *
+     * 返回 { checked, ok, reason }。`checked: false` 表示没有可用的解释器，
+     * 那不是通过——调用方必须如实告诉用户「无法复验」，而不是假装成功。
+     */
+    async function importCheckNode(target, python, executorRoot = "") {
+        if (!python) return { checked: false, ok: false, reason: "没有可用的解释器，无法复验节点能否加载" };
+        // 与 ComfyUI 加载自定义节点的方式保持一致：
+        //   - 工作目录是执行端根目录（ComfyUI 自己就是从那里跑的）；
+        //   - 根目录在 sys.path 上，所以 `import comfy` / `import folder_paths`
+        //     这些顶层模块能解析到。
+        // 少了这一条，几乎每个真实节点都会被误判成「加载不了」并回滚。
+        const script = [
+            "import importlib.util, os, sys, traceback",
+            "root = sys.argv[2]",
+            "if root and root not in sys.path:",
+            "    sys.path.insert(0, root)",
+            "target = sys.argv[1]",
+            "name = os.path.basename(target.rstrip(os.sep))",
+            "try:",
+            "    spec = importlib.util.spec_from_file_location(name, os.path.join(target, '__init__.py'))",
+            "    module = importlib.util.module_from_spec(spec)",
+            "    sys.modules[name] = module",
+            "    spec.loader.exec_module(module)",
+            "except Exception as exc:",
+            "    traceback.print_exc()",
+            "    sys.stderr.write('IMPORT_FAILED: %s\\n' % exc)",
+            "    sys.exit(3)",
+            "sys.exit(0)",
+        ].join("\n");
+        return await new Promise((resolve) => {
+            const child = spawn(python, ["-c", script, target, executorRoot || ""], {
+                cwd: executorRoot || path.dirname(target),
+                env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+            });
+            let output = "";
+            const collect = (data) => {
+                output += String(data);
+                if (output.length > 8000) output = output.slice(-8000);
+            };
+            child.stdout.on("data", collect);
+            child.stderr.on("data", collect);
+            const finish = (code, error) => {
+                if (error) {
+                    resolve({ checked: true, ok: false, reason: `无法运行解释器：${error.message}` });
+                    return;
+                }
+                if (code === 0) {
+                    resolve({ checked: true, ok: true, reason: "" });
+                    return;
+                }
+                const line = output.split(/\r?\n/).reverse().find((entry) => entry.includes("IMPORT_FAILED:")) || "";
+                const detail = line ? line.replace(/^.*IMPORT_FAILED:\s*/, "") : truncate(output.trim(), 400);
+                resolve({ checked: true, ok: false, reason: detail || `节点导入失败（exit ${code}）` });
+            };
+            child.on("error", (error) => finish(null, error));
+            child.on("exit", (code) => finish(code, null));
+        });
+    }
+
+    // 平台缺口：节点在这台机器上装得上但加载不了（CUDA 专属依赖、平台不支持等）。
+    // 回滚已经发生，这里只负责把结论如实带给用户。
+    function platformGapError(message, hint) {
+        const error = new Error(message);
+        if (hint) error.hint = hint;
+        error.platformGap = { kind: "platform", reason: message };
+        return error;
+    }
+
+    // 安装完成前的最后一道关：它能被加载吗？
+    //
+    // 只有非 Windows 平台跑这一步——Windows 是回归基线，它的行为一行不改
+    // （那边历史上就没有这道检查，加载失败由 ComfyUI 启动时报出来）。
+    async function verifyInstalledNode({ target, python, jobItem }) {
+        if (platform() === "win32") {
+            jobItem.importChecked = false;
+            return { ok: true, checked: false };
+        }
+        jobItem.status = "verifying";
+        jobItem.message = "正在复验节点能否加载…";
+        updateJob(jobItem.job);
+        const check = await importCheckNode(target, python, comfyRoot());
+        jobItem.importChecked = check.checked && check.ok;
+        if (!check.checked) {
+            // 没有解释器就说没有：不假装通过，也不因此回滚一个可能完全正常的节点。
+            jobItem.hint = `${check.reason}；节点已落盘，重启 ComfyUI 后以其加载日志为准。`;
+            return { ok: true, checked: false };
+        }
+        if (check.ok) return { ok: true, checked: true };
+        // 回滚：目标目录整体删掉，不留半成品。
+        await fsp.rm(target, { recursive: true, force: true }).catch(() => {});
+        const label = jobItem.label || jobItem.id;
+        return {
+            ok: false,
+            checked: true,
+            error: platformGapError(
+                `${label} 装上了但加载不了，已回滚：${check.reason}`,
+                `这类节点依赖当前平台没有的东西（常见是 CUDA 算子或 Windows 专用扩展）。` +
+                    `可以换一个在 ${platform()} 上可用的工作流变体，或者到支持该平台的执行端上安装。`,
+            ),
+        };
+    }
+
     async function installNode(resource, jobItem, signal) {
         const root = comfyRoot();
         if (!root) throw new Error("未找到 ComfyUI 安装目录");
@@ -2122,12 +2857,16 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             jobItem.skipped = true;
             return;
         }
-        const sources = normalizeSources(resource);
+        const sources = downloadableSources(resource, allowOverseas?.());
         const bundleDir = resource.bundleDir ? path.resolve(config.rootDir, String(resource.bundleDir)) : "";
         if (bundleDir && !bundleDir.startsWith(`${path.resolve(config.rootDir)}${path.sep}`)) {
             throw new Error(`节点内置目录越界：${resource.bundleDir}`);
         }
-        if (!sources.length && !(bundleDir && isDir(bundleDir))) throw new Error("没有配置节点下载源");
+        // 随包目录是本地来源，不受国外源开关影响；一条网络源都没有时它仍然能把节点装上。
+        if (!sources.length && !(bundleDir && isDir(bundleDir))) {
+            installSources(resource, allowOverseas?.(), { kind: "节点下载源" });
+            throw new Error("没有配置节点下载源");
+        }
         // 每次任务独占 archive/extract，取消后的旧任务不会与新任务共享临时文件。
         const installRoot = newInstallRoot(root, resource.id);
         const temp = path.join(installRoot, "payload");
@@ -2149,6 +2888,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                     await fsp.mkdir(path.dirname(target), { recursive: true });
                     throwIfCanceled(signal);
                     if (!isDir(target)) await fsp.rename(sourceDir, target);
+                    // mac 额外做一次 import 复验；失败必须回滚，不能留一个加载不了的插件。
+                    const copyCheck = await verifyInstalledNode({ target, python: executorPython(), jobItem });
+                    if (!copyCheck.ok) throw copyCheck.error;
                     lock.installed = lock.installed || {};
                     lock.installed[resource.id] = { version: index?.version || "", target: resource.target, size: resource.size || 0, installedAt: nowIso() };
                     lock.updatedAt = nowIso();
@@ -2201,6 +2943,8 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                         if (movedBackup) await fsp.rename(backup, target).catch(() => {});
                         throw error;
                     }
+                    const importCheck = await verifyInstalledNode({ target, python: executorPython(), jobItem });
+                    if (!importCheck.ok) throw importCheck.error;
                     lock.installed = lock.installed || {};
                     lock.installed[resource.id] = { version: index?.version || "", target: resource.target, size: resource.size || 0, installedAt: nowIso() };
                     lock.updatedAt = nowIso();
@@ -2250,8 +2994,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         const archive = path.join(installRoot, "payload.zip");
         const extract = path.join(installRoot, "extract");
         await fsp.mkdir(installRoot, { recursive: true });
-        const sources = normalizeSources(resource);
-        if (!sources.length) throw new Error("没有配置下载源");
+        const sources = installSources(resource, allowOverseas?.());
         let lastError = null;
         for (const source of sources) {
             try {
@@ -2647,6 +3390,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
                 } catch (error) {
                     item.status = "error";
                     item.error = truncate(error.message || String(error), 500);
+                    // 可操作提示（怎么改权限、该换哪个目录）必须随错误一起到用户面前，
+                    // 否则「目录不可写」等于什么也没说。
+                    if (error.hint) item.hint = error.hint;
                     logger?.warn?.(`资源安装失败 ${item.id}: ${item.error}`);
                 } finally {
                     job.controllers.delete(item.id);
@@ -2665,6 +3411,9 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             } catch (error) {
                 item.status = "error";
                 item.error = truncate(error.message || String(error), 500);
+                if (error.hint) item.hint = error.hint;
+                // 平台缺口与「下载失败」是两件事：前者装不上，后者可以重试。
+                if (error.platformGap) item.platformGap = error.platformGap;
                 logger?.warn?.(`节点安装失败 ${item.id}: ${item.error}`);
             } finally {
                 job.controllers.delete(item.id);
@@ -2735,14 +3484,22 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         inventoryCache.clear();
         clearExtraModelPathsCache();
         if (job.status === "running") {
-            const failed = job.items.filter((item) => item.status === "error").length;
+            const failedItems = job.items.filter((item) => item.status === "error");
+            const failed = failedItems.length;
             const hinted = job.items.some((item) => item.status === "error" && item.hint);
+            // 「联网失败可以重试」与「这台机器跑不了」是两句不同的话。
+            // 只报「N 项失败，用备用源重试」会把用户送进一个注定失败的重试循环。
+            const gaps = failedItems.filter((item) => item.platformGap).length + (job.skippedPlatformGaps || []).length;
             job.status = failed ? "error" : "done";
             job.message = failed
-                ? hinted
-                    ? `${failed} 项失败，其中本机编译失败，请按提示交给 AI Agent 处理`
-                    : `${failed} 项失败，请查看日志或用备用源重试`
-                : "资源已就绪";
+                ? gaps && gaps === failed + (job.skippedPlatformGaps || []).length
+                    ? `${gaps} 项在当前平台不可用（已跳过或回滚），重试不会改变结果`
+                    : hinted
+                      ? `${failed} 项失败，其中本机编译失败，请按提示交给 AI Agent 处理`
+                      : `${failed} 项失败，请查看日志或用备用源重试`
+                : gaps
+                  ? `资源已就绪（${gaps} 项在当前平台不可用，已跳过）`
+                  : "资源已就绪";
             job.error = failed ? "部分资源安装失败" : "";
         }
         updateJob(job);
@@ -2756,19 +3513,239 @@ export function createResourceManager({ config, setup, registry, logger, workflo
 
     let activeJob = null;
 
-    function install({ ids = [], packs = [] } = {}) {
+    // 下载盘余量预检的保守系数：解压、临时 .part、节点 scratch 都要地方。
+    // 这个数原本只活在下载那一处；现在提前到开任务之前，两处必须同一个值，
+    // 否则用户会看到「清单说够」然后「下载说不够」。
+    const DISK_SAFETY_FACTOR = 1.05;
+
+    // 可用字节。注入优先（测试要能造出「刚好差一截」的盘），否则问文件系统。
+    //
+    // 注入函数返回 null 表示「读不出来」（不是 0）；此时不许当成够。
+    // 用同步 statfs 是刻意的：`plan()` 是只读清单，调用方（含 HTTP 路由）把它当
+    // 一次同步取值来用；为了一个数字把整条链路改成 async 会波及所有既有调用点。
+    function freeBytesAt(dir) {
+        if (typeof freeBytes === "function") {
+            const injected = freeBytes(dir);
+            return injected === null || injected === undefined ? null : Math.max(0, Number(injected));
+        }
+        if (freeBytes !== null && freeBytes !== undefined) return Math.max(0, Number(freeBytes));
+        try {
+            const statfs = fs.statfsSync(dir);
+            return Math.max(0, Number(statfs.bavail) * Number(statfs.bsize));
+        } catch {
+            return null;
+        }
+    }
+
+    // 把「要下多少 / 要占多少 / 剩多少 / 差多少」算成一组数字。
+    //
+    // 为什么都要：「空间不足」是一句正确的废话，用户没法据此行动。
+    // 差 200MB 的人会去删一个缓存，差 120GB 的人会去换盘——判据就是这个差值。
+    // 每个落点单独算：一次安装可能跨两个盘（模型盘 + 插件盘），按最小值判。
+    function diskHeadroomFor(entries) {
+        const requiredBytes = entries.reduce((sum, entry) => sum + Math.max(0, Number(entry.size) || 0), 0);
+        if (!requiredBytes) return { checked: true, ok: true, requiredBytes: 0, reserveBytes: 0, freeBytes: null, shortfallBytes: 0, message: "" };
+        // 下载量是用户看到的「要下多少」；盘上真实占用还要算上解压与 .part 的余量。
+        const reserveBytes = Math.round(requiredBytes * DISK_SAFETY_FACTOR);
+        const dirs = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        let free = null;
+        for (const dir of dirs) {
+            const value = freeBytesAt(dir);
+            // 一个落点测不出来时不当成够：宁可少报，不可虚报。
+            if (value === null) {
+                free = null;
+                break;
+            }
+            free = free === null ? value : Math.min(free, value);
+        }
+        if (free === null) {
+            return {
+                checked: false,
+                ok: true,
+                requiredBytes,
+                reserveBytes,
+                freeBytes: null,
+                shortfallBytes: 0,
+                message: "无法读取目标磁盘的剩余空间（statfs 失败），本次没有做余量预检。",
+            };
+        }
+        const shortfallBytes = Math.max(0, reserveBytes - free);
+        return {
+            checked: true,
+            ok: shortfallBytes === 0,
+            requiredBytes,
+            reserveBytes,
+            freeBytes: free,
+            shortfallBytes,
+            dirs,
+            factor: DISK_SAFETY_FACTOR,
+            message:
+                shortfallBytes === 0
+                    ? ""
+                    : `磁盘空间不足：这次要下 ${formatByteSize(requiredBytes)}（盘上需 ${formatByteSize(reserveBytes)}），` +
+                      `目标盘只剩 ${formatByteSize(free)}，还差 ${formatByteSize(shortfallBytes)}。`,
+        };
+    }
+
+    function diskHeadroomError(headroom) {
+        const error = new Error(headroom.message);
+        error.status = 409;
+        error.code = "insufficient_disk_space";
+        // 结构化一份：界面要拿它排版，不该去正则里抠数字。
+        error.disk = {
+            requiredBytes: headroom.requiredBytes,
+            freeBytes: headroom.freeBytes,
+            shortfallBytes: headroom.shortfallBytes,
+            targets: headroom.dirs || [],
+        };
+        return error;
+    }
+
+    /**
+     * 只读清单：不下载、不写盘，把「这次安装会做什么」先算出来给用户看。
+     *
+     * 这是运行任何安装前的必经一步——先看清要下哪些文件、从哪来、多大、
+     * 落到哪里、有没有 sha 校验，再决定是否落盘。体积是估算的最大值，
+     * 不是承诺值：来源顺序会变，但不会比它更大。
+     */
+    function plan({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
+        if (!index) throw new Error("资源索引尚未加载");
+        const selection = resolveSelection({ ids, packs, workflows, optionalIds });
+        // 清单展示 required + optional 全部；体积与余量只算**这次真的会装**的
+        // （硬依赖 + 用户勾了的可选），否则默认不选的东西会把「要下多少」虚高。
+        const selected = selection.displayOrdered;
+        const requiredSet = new Set(selection.requiredIds);
+        const selectedSet = new Set([...selection.requiredIds, ...selection.requestedOptionalIds]);
+        const root = comfyRoot();
+        const entries = [];
+        const gaps = [];
+        let totalBytes = 0;
+        let shaCount = 0;
+        for (const resource of selected) {
+            const statusItem = resourceStatus(resource, root);
+            if (statusItem.status === "present") continue;
+            if (statusItem.status === "platform-gap") {
+                gaps.push({ id: resource.id, label: resource.label || resource.id, reason: statusItem.platformGap?.reason || "" });
+                continue;
+            }
+            const sources = (() => {
+                try {
+                    return installSources(resource, allowOverseas?.());
+                } catch (error) {
+                    // 清单阶段不抛错：把「这个资源下不了」作为一行展示，用户自己决定。
+                    return [];
+                }
+            })();
+            let target = "";
+            let targetError = "";
+            try {
+                target = targetPath(resource, root);
+            } catch (error) {
+                targetError = error.message;
+            }
+            const size = Number(resource.size) || 0;
+            const isSelected = selectedSet.has(resource.id);
+            if (isSelected) {
+                totalBytes += size;
+                if (resource.sha256 || sources.some((source) => source.sha256)) shaCount += 1;
+            }
+            entries.push({
+                id: resource.id,
+                label: resource.label || resource.id,
+                type: resource.type || "model",
+                // 分组对「这次选择」成立：硬依赖永远 required，其余才算 optional。
+                group: requiredSet.has(resource.id) ? "required" : "optional",
+                selected: isSelected,
+                target,
+                targetError,
+                size,
+                sha256: resource.sha256 || "",
+                shaVerified: Boolean(resource.sha256 || sources.some((source) => source.sha256)),
+                // 真实的候选顺序（已按国内源优先过滤）。
+                sources: sources.map((source) => ({
+                    url: source.url || "",
+                    label: source.label || "",
+                    kind: source.kind || "",
+                    host: (() => {
+                        try {
+                            return source.url ? new URL(source.url).hostname : "";
+                        } catch {
+                            return "";
+                        }
+                    })(),
+                    size: Number(source.size) || 0,
+                    sha256: String(source.sha256 || ""),
+                })),
+                sourceCount: sources.length,
+                blockedReason: sources.length ? "" : targetError || "没有可用的下载源（只剩国外源，或索引未配置）",
+            });
+        }
+        const writableRoots = [...new Set(entries.map((entry) => path.dirname(entry.target)).filter(Boolean))];
+        const disk = diskHeadroomFor(entries.filter((entry) => entry.selected));
+        return {
+            ok: true,
+            root,
+            rootPlan: (() => {
+                try {
+                    return modelRootPlan("upscale_models");
+                } catch {
+                    return null;
+                }
+            })(),
+            entries,
+            platformGaps: gaps,
+            totalBytes,
+            totalLabel: totalBytes ? `${(totalBytes / 1024 ** 3).toFixed(2)} GB` : "0",
+            // 装之前的三个数字：要下多少、盘上还剩多少、差多少。
+            disk,
+            shaVerified: shaCount,
+            shaMissing: entries.length - shaCount,
+            targets: writableRoots,
+            // 两组：required 默认全选，optional 默认不选。
+            // 界面直接渲染这两个数组，不需要自己拿 group 字段再分一次类。
+            requiredIds: entries.filter((entry) => entry.group === "required").map((entry) => entry.id),
+            optionalIds: entries.filter((entry) => entry.group === "optional").map((entry) => entry.id),
+            groups: {
+                required: entries.filter((entry) => entry.group === "required"),
+                optional: entries.filter((entry) => entry.group === "optional"),
+            },
+            workflows: workflows.map(String),
+            allowOverseas: Boolean(allowOverseas?.()),
+            mode: connectionMode?.() || "",
+        };
+    }
+
+    function install({ ids = [], packs = [], workflows = [], optionalIds = [] } = {}) {
         if (!index) throw new Error("资源索引尚未加载");
         // 取消仅表示不再开始新项；activeJob 必须保留到异步下载/解压/清理收尾完成。
         if (activeJob) {
             const finishing = activeJob.status === "canceled" ? "，上一任务正在取消并清理临时文件" : "";
             throw new Error(`已有安装任务在进行中（${activeJob.items.filter((item) => item.status !== "done").length} 项未完成）${finishing}，请稍候`);
         }
-        const selected = selectResources({ ids, packs });
+        const selection = resolveSelection({ ids, packs, workflows, optionalIds });
+        const selected = selection.ordered;
         const root = comfyRoot();
         const missing = [];
+        const skippedGaps = [];
         for (const resource of selected) {
             const statusItem = resourceStatus(resource, root);
             if (statusItem.status === "present") continue;
+            // 平台缺口不进安装清单：装了也跑不了，把它排进队列只会让用户等一次注定失败。
+            if (statusItem.status === "platform-gap") {
+                skippedGaps.push({
+                    id: resource.id,
+                    label: resource.label || resource.id,
+                    reason: statusItem.platformGap?.reason || "当前平台不可用",
+                });
+                continue;
+            }
+            // 落点必须与这个实例实际在扫的目录一致（#14）。不一致时在**开任务之前**就拒绝：
+            // 否则用户会先看到一个「安装中」的任务，再看到它失败，而且失败发生在写入阶段。
+            if (String(resource.type || "model") === "model") {
+                const dir = targetParts(resource.target).dir;
+                const plan = modelRootPlan(dir, root);
+                if (plan.source === "desktop-mismatch") throw new Error(plan.reason);
+            }
             // 索引可能来自旧远端或旧缓存：下载禁令按资源 ID 判定，不能依赖 downloadable 字段。
             if (isRetiredResourceId(resource.id) || resource.downloadable === false) {
                 throw new Error(`${resource.label || resource.id} 已停止提供新下载；已有文件可继续使用。`);
@@ -2778,9 +3755,36 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             }
             missing.push(resource);
         }
+        // 余量预检在**开任务之前**做完。
+        //
+        // 放在这里而不是沿用下载时的单文件检查，是因为用户点的是「一次装齐」：
+        // 逐个文件检查意味着他已经等了二十分钟、装完前三个，才在第四个上撞墙。
+        // 一次算总数、一次拒绝，并且把差额说清楚。
+        if (missing.length) {
+            const headroom = diskHeadroomFor(
+                missing.map((resource) => {
+                    let target = "";
+                    try {
+                        target = targetPath(resource, root);
+                    } catch {
+                        target = "";
+                    }
+                    return { target, size: Number(resource.size) || 0 };
+                }),
+            );
+            if (!headroom.ok) throw diskHeadroomError(headroom);
+        }
         const job = {
             id: `res_${crypto.randomBytes(6).toString("hex")}`,
             status: "running",
+            // 原始请求要留下：重启后按同一组参数重新选资源（索引可能换过版本），
+            // 比重放一份旧的依赖快照更准。
+            request: {
+                ids: [...ids].map(String),
+                packs: [...packs].map(String),
+                workflows: [...workflows].map(String),
+                optionalIds: [...optionalIds].map(String),
+            },
             message: missing.length ? "安装中" : "资源已齐全",
             createdAt: nowIso(),
             updatedAt: nowIso(),
@@ -2797,11 +3801,15 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             })),
             controllers: new Map(),
             error: "",
+            // 被平台缺口挡在外面的条目：明确列出来，别让「已齐全」听起来像都装好了。
+            // 单独存一份，updateJob 会把它们与运行期发现的缺口合并成 job.platformGaps。
+            skippedPlatformGaps: skippedGaps,
+            platformGaps: skippedGaps,
         };
         updateJob(job);
         if (!missing.length) {
             job.status = "done";
-            job.message = "资源已齐全";
+            job.message = skippedGaps.length ? `没有可安装的资源（${skippedGaps.length} 项当前平台不可用）` : "资源已齐全";
             updateJob(job);
             return jobSnapshot(job);
         }
@@ -2869,7 +3877,7 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         }
     }
 
-    async function init() {
+    async function init({ resume = true } = {}) {
         if (!hardwareOverride) hardware = await probeHardware();
         await loadLock();
         await loadIndex();
@@ -2877,6 +3885,14 @@ export function createResourceManager({ config, setup, registry, logger, workflo
             await pruneMainModels();
         } catch (error) {
             logger?.warn?.(`主模型覆盖范围校正失败：${error.message}`);
+        }
+        // 续跑必须在索引加载之后：恢复时要按 id 重新解析资源。
+        if (resume) {
+            try {
+                await resumePersistedJobs();
+            } catch (error) {
+                logger?.warn?.(`恢复未完成的资源安装失败：${error.message}`);
+            }
         }
         return status();
     }
@@ -2887,5 +3903,5 @@ export function createResourceManager({ config, setup, registry, logger, workflo
         runtimeStatusCache.clear();
     }
 
-    return { init, status, refresh, install, setMainModel, setResourceReplacement, pickResourceReplacement, getJob, cancelJob, invalidate, runtimeProblemsFor, comfyRoot, comfyPython, indexPath };
+    return { init, status, refresh, plan, install, setMainModel, setResourceReplacement, pickResourceReplacement, getJob, cancelJob, invalidate, runtimeProblemsFor, comfyRoot, comfyPython, indexPath };
 }

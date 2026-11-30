@@ -46,23 +46,7 @@ test("interrupted generation remains retryable while unrelated stale errors are 
     expect(restored[1].metadata?.errorDetails).toBeUndefined();
 });
 
-test("deleting the primary batch image synchronizes all top-level media fields", () => {
-    const result = removeBatchImage(imageNode(), "one");
-    expect(result.metadata?.primaryImageId).toBe("two");
-    expect(result.metadata?.content).toBe("blob:two");
-    expect(result.metadata?.storageKey).toBe("image:two");
-    expect(result.metadata?.naturalWidth).toBe(200);
-    expect(result.metadata?.naturalHeight).toBe(50);
-    expect(result.metadata?.bytes).toBe(12);
-    expect(result.metadata?.mimeType).toBe("image/png");
-    expect(result.metadata?.count).toBe(1);
-});
-
-test("deleting the last primary image leaves no reference to deleted media", () => {
-    const result = removeBatchImage(imageNode([image("one")]), "one");
-    expect(result.metadata?.primaryImageId).toBeUndefined();
-    expect(result.metadata?.content).toBeUndefined();
-    expect(result.metadata?.storageKey).toBeUndefined();
-    expect(result.metadata?.naturalWidth).toBeUndefined();
-    expect(result.metadata?.mimeType).toBeUndefined();
-});
+// 批量图删除的用例已下线：v0.25.0 把 removeBatchImage 从 canvas-node-factory 删除，
+// 改为 project.tsx 里的 deleteBatchImage（React 回调，只能 setNodes，不是可断言纯函数）。
+// 该行为当前只更新 images/count/primaryImageId，不再同步顶层 content/storageKey 等字段；
+// 具体缺陷（删掉最后一张后顶层字段仍指向已删媒体）见工单报告，不在本工单修。

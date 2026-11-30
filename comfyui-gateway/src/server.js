@@ -14,6 +14,8 @@ import { createAssistantManager } from "./assistant.js";
 import { attachAssistantProxy, withAssistantProxyUrl } from "./assistant-proxy.js"; /* rp1105e */
 import { createComfyBridge } from "./comfy-bridge.js";
 import { createComfyClient } from "./comfy-client.js";
+import { createConnectionStore, probeOwnership, remoteWriteRefusal, requiredLayerFor, resolveCapabilities } from "./comfy-connection.js";
+import { planRestart, requestManagerReboot } from "./restart-chain.js";
 import { createLogger, loadConfig } from "./config.js";
 import { describeAutoDirectories, detectComfyLayout, directoryLoadReport, manualCustomNodeRoots, normalizeDirectorySettings, saveDirectorySettings, scanDirectories, validateDirectorySettings, writeManagedExtraPaths } from "./directories.js";
 import { pickFolder } from "./folder-picker.js";
@@ -48,6 +50,7 @@ import { resolveYue2Precision, runYue2ComfySong, synthesizeSpeech, synthesizeSpe
 import { autoSongDuration, buildSongStyle, lyricsDurationIssue } from "./audio-engine.js";
 import { createWorkflowVisibilityStore } from "./workflow-visibility.js";
 import { buildScene3dPrompt, evaluateScene3dMetrics, placeSource, prepareSeamAssets, resolveScene3dPython, scene3dScriptPath, SCENE3D_PANO_ID, SCENE3D_SEAM_ID, stitchPanorama } from "./scene3d.js";
+import { normalizeBackend } from "./platform-availability.js";
 import { workflowAvailabilityProblem } from "./workflow-availability.js";
 import { alignH3Frames, alignViggleFramesUp, capH3ReferenceFrames, framesFromSeconds, extFromMime, jsonError, nowIso, parseSize, randomId, safeFileName, sleep, VIGGLE_MAX_FRAMES, VIGGLE_MIN_FRAMES } from "./util.js";
 
@@ -189,7 +192,12 @@ function gpuVramTotalGb(stats) {
   const totals = (stats?.gpu || [])
     .map((gpu) => Number(gpu.memoryTotalMb))
     .filter((value) => Number.isFinite(value) && value > 0);
-  return totals.length ? Math.max(...totals) / 1024 : 0;
+  const gb = totals.length ? Math.max(...totals) / 1024 : 0;
+  // mac 的「显存」读数是统一内存总量，不是一块独立显卡的容量。
+  // 用它套「16GB 卡必 OOM」那种分档会把一台 24GB 的机器当成 24GB 独显来收敛，
+  // 所以在统一内存口径下不按显存档位收敛，交给执行端自己报 OOM。
+  if (stats?.unifiedMemory) return 0;
+  return gb;
 }
 
 function corsMiddleware(config) {
@@ -481,6 +489,14 @@ function diagnosticProblems(problems = [], limit = 20) {
       candidates: Array.isArray(problem?.candidates)
         ? problem.candidates.slice(0, 10).map(sanitizeModelValue)
         : undefined,
+      // 平台缺口要能被机读区分：子因（backend / memory）与声明本身。
+      // 这些标识符都是注册表里的枚举与设备类型，不含路径或权重名。
+      code: problem?.code ? String(problem.code) : undefined,
+      requiresBackend: problem?.requiresBackend ? String(problem.requiresBackend) : undefined,
+      actualBackend: problem?.actualBackend ? String(problem.actualBackend) : undefined,
+      actualBackends: Array.isArray(problem?.actualBackends) ? problem.actualBackends.map(String) : undefined,
+      minMemoryGb: Number.isFinite(Number(problem?.minMemoryGb)) && problem?.minMemoryGb !== null ? Number(problem.minMemoryGb) : undefined,
+      actualMemoryGb: Number.isFinite(Number(problem?.actualMemoryGb)) && problem?.actualMemoryGb !== null ? Number(problem.actualMemoryGb) : undefined,
     }));
 }
 
@@ -552,6 +568,9 @@ function diagnosticWorkflow(entry, setup, status, { workflowVisibility } = {}) {
     type: entry.type,
     enabled: entry.hidden !== true && !workflowVisibility?.isHidden?.(entry.id),
     available: status?.available === true,
+    // 四态与下一步动作：资源缺口装得上，平台缺口换后端，两者不能混。
+    kind: status?.kind || null,
+    action: status?.action ?? null,
     stale: status?.stale === true,
     problems: diagnosticProblems(status?.problems),
     variants,
@@ -607,6 +626,22 @@ export async function createGatewayApp(overrides = {}) {
   } catch (error) {
     logger.warn(`恢复升级前工作流失败：${error.message}`);
   }
+  // 连接配置的真源：data/comfy-connection.json。启动器只给首次默认值，之后改配置不用重启网关。
+  const connections = createConnectionStore({
+    dataDir: config.dataDir,
+    logger,
+    defaults: {
+      mode: config.comfyConnectionMode,
+      url: config.comfyUrl,
+      token: config.comfyToken,
+      comfyDir: config.comfyDir,
+      allowOverseas: config.allowOverseasSources,
+      mpsMemoryRatio: config.mpsMemoryRatio,
+    },
+  });
+  await connections.load();
+  // 配置文件里已经有地址时，它以配置文件为准（启动器注入的 COMFY_URL 只是默认值）。
+  if (connections.get().url) config.comfyUrl = connections.get().url;
   const previewHub = createPreviewHub({ comfyUrl: () => comfy.baseUrl(), logger });
   const comfy = createComfyClient({
     baseUrl: config.comfyUrl,
@@ -696,9 +731,32 @@ export async function createGatewayApp(overrides = {}) {
   if (config.allowRemote && !config.gatewayToken) {
     logger.warn("ALLOW_REMOTE=1 但未设置 GATEWAY_TOKEN：接口无令牌保护，仅可在可信内网使用，不要映射到公网。");
   }
-  const resources = createResourceManager({ config, setup, registry, logger, workflowVisibility, mainModels });
+  const resources = createResourceManager({
+    config,
+    setup,
+    registry,
+    logger,
+    workflowVisibility,
+    mainModels,
+    // 连接模式与「允许国外源」都取自连接配置（真源是 data/comfy-connection.json），
+    // 用闭包读而不是取值快照：设置页改完即时生效，不需要重建资源管理器。
+    connectionMode: () => connections.get().mode || "",
+    allowOverseas: () => connections.get().allowOverseas === true,
+  });
   await resources.init();
   setup.setRuntimeProblemProvider?.((workflowId) => resources.runtimeProblemsFor(workflowId));
+
+  /* --------------------------------------------------- 连接模式与能力矩阵 */
+
+  // 每次读取都重新问一遍启动器：它是否持有该执行端的子进程。
+  // 这是判定所有权的唯一来源，查不到就把所有权判为「无」。
+  async function currentCapabilities() {
+    const connection = connections.get();
+    const ownership = await probeOwnership({ controlUrl: config.launcherControlUrl });
+    const localRoot = resources.comfyRoot?.() || config.comfyDir || "";
+    return { connection, capabilities: resolveCapabilities({ connection, ownership, localRoot }) };
+  }
+
   // 启动器只靠端口接管 ComfyUI 时可能拿不到安装目录；自由卡片仍应能工作。
   async function resolveFreeWorkflowsDir() {
     const collect = (folderPaths) =>
@@ -860,6 +918,28 @@ export async function createGatewayApp(overrides = {}) {
     limits: { fileSize: config.maxUploadBytes, files: 12 },
   });
 
+  // 远端模式下资源层/控制层的写操作整块拒绝：中间件集中挡，避免每个路由各写一遍
+  // 而且漏掉一个。读接口照常放行（画布仍能列模型、提交任务）。
+  app.use(async (req, res, next) => {
+    try {
+      const layer = requiredLayerFor(req.method, req.path);
+      if (!layer) return next();
+      const { capabilities } = await currentCapabilities();
+      const refusal = remoteWriteRefusal(capabilities, layer);
+      if (!refusal) return next();
+      res.status(refusal.status).json(
+        jsonError(refusal.message, {
+          status: refusal.status,
+          code: refusal.code,
+          type: "invalid_request_error",
+          details: refusal.details,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
   app.get("/health", async (_req, res) => {
     const reachable = await Promise.race([comfy.isReachable(), sleep(60000).then(() => false)]);
     const setupStatus = setup.status();
@@ -888,6 +968,45 @@ export async function createGatewayApp(overrides = {}) {
   app.get("/api/setup/status", (_req, res) => {
     // revision 是 SSE 变更序列号，setup.revision 是最近一次成功提交的扫描代际。
     res.json({ ok: true, status: setup.status(), comfyUrl: comfy.baseUrl(), revision: modelEvents.snapshot().revision });
+  });
+
+  // 连接配置：画布设置页与 /admin 读写的都是这一份，持久化在 data/comfy-connection.json。
+  app.get("/api/comfy-connection", async (_req, res) => {
+    const { connection, capabilities } = await currentCapabilities();
+    res.json({ ok: true, connection, capabilities, reachable: await comfy.isReachable() });
+  });
+
+  app.put("/api/comfy-connection", async (req, res) => {
+    const body = req.body || {};
+    const before = connections.get();
+    const connection = await connections.set({
+      mode: body.mode === undefined ? before.mode : String(body.mode || "").trim().toLowerCase(),
+      url: body.url === undefined ? before.url : String(body.url || ""),
+      token: body.token === undefined ? before.token : String(body.token || ""),
+      comfyDir: body.comfyDir === undefined ? before.comfyDir : String(body.comfyDir || ""),
+      allowOverseas: body.allowOverseas === undefined ? before.allowOverseas : body.allowOverseas === true,
+      mpsMemoryRatio: body.mpsMemoryRatio === undefined ? before.mpsMemoryRatio : Number(body.mpsMemoryRatio),
+    });
+    // 即时生效：地址真的切过去，依赖旧地址的组件都读 comfy.baseUrl()，一起跟着换。
+    if (connection.url) {
+      comfy.setBaseUrl(connection.url);
+      config.comfyUrl = connection.url;
+      // 状态里那份地址也要跟着走，否则 /api/setup/status 会报旧地址。
+      setup.state.comfyUrl = connection.url;
+    }
+    if (connection.comfyDir && connection.comfyDir !== config.comfyDir) {
+      config.comfyDir = connection.comfyDir;
+    }
+    logger.info(`连接配置已更新：mode=${connection.mode} url=${connection.url}${connection.comfyDir ? ` comfyDir=${connection.comfyDir}` : ""}`);
+    const capabilities = resolveCapabilities({
+      connection,
+      ownership: await probeOwnership({ controlUrl: config.launcherControlUrl }),
+      localRoot: resources.comfyRoot?.() || config.comfyDir || "",
+    });
+    // 可达性与能力矩阵跟着新配置立刻重算，用户不用再点一次「刷新」。
+    const reachable = await comfy.isReachable();
+    if (reachable) void setup.scan("connection-change").catch(() => {});
+    res.json({ ok: true, connection, capabilities, reachable });
   });
 
   app.get("/api/setup/diagnostics", async (req, res) => {
@@ -1021,14 +1140,39 @@ export async function createGatewayApp(overrides = {}) {
     }
   });
 
-  app.post("/api/resources/install", (req, res) => {
+  // 只读清单：不落盘。用户先看清要下什么、多大、从哪来、落到哪，再决定。
+  // 一次选择的三种入口：资源 id / 功能包 id / 工作流 id（+ 勾选的可选资源）。
+  // 工作流入口是用户的心智单位：他看到的是「这个工作流要装什么」，不是包。
+  const resourceSelection = (body) => ({
+    ids: Array.isArray(body?.ids) ? body.ids.map(String) : [],
+    packs: Array.isArray(body?.packs) ? body.packs.map(String) : [],
+    workflows: Array.isArray(body?.workflows) ? body.workflows.map(String) : [],
+    optionalIds: Array.isArray(body?.optionalIds) ? body.optionalIds.map(String) : [],
+  });
+
+  app.post("/api/resources/plan", (req, res) => {
     try {
-      const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
-      const packs = Array.isArray(req.body?.packs) ? req.body.packs : [];
-      if (!ids.length && !packs.length) throw new Error("请选择要安装的资源或功能包");
-      res.json({ ok: true, job: resources.install({ ids, packs }) });
+      const selection = resourceSelection(req.body);
+      if (!selection.ids.length && !selection.packs.length && !selection.workflows.length) throw new Error("请选择要安装的资源、功能包或工作流");
+      res.json({ ok: true, plan: resources.plan(selection) });
     } catch (error) {
       res.status(400).json({ ok: false, error: { message: error.message } });
+    }
+  });
+
+  app.post("/api/resources/install", (req, res) => {
+    try {
+      const selection = resourceSelection(req.body);
+      if (!selection.ids.length && !selection.packs.length && !selection.workflows.length) throw new Error("请选择要安装的资源、功能包或工作流");
+      res.json({ ok: true, job: resources.install(selection) });
+    } catch (error) {
+      // 余量不足是「环境条件不满足」，不是请求写错了：409 + 结构化差额，
+      // 界面上要能直接说「还差 11.8GB」而不是把 400 当参数错误去修。
+      const status = Number(error?.status) || 400;
+      res.status(status).json({
+        ok: false,
+        error: { message: error.message, code: error?.code || undefined, disk: error?.disk || undefined },
+      });
     }
   });
 
@@ -1148,21 +1292,127 @@ export async function createGatewayApp(overrides = {}) {
     res.json(await applyUpdate(config, { dryRun: req.body?.dryRun === true, force: req.body?.force === true }));
   });
 
+  // 重启降级链（PLAN §6.6）。三条路径都必须可解释，且都不自动关用户的窗口：
+  //   spawn  → 走启动器（它持有子进程）
+  //   adopt  → 先请执行端自带的 Manager reboot；不成返回 202 + 一个可选项
+  //   remote → 403
   app.post("/api/system/restart-comfy", async (_req, res) => {
+    const { connection, capabilities } = await currentCapabilities();
+    if (capabilities.mode === "remote") {
+      throw new HttpError(`远端模式下不能重启执行端：${capabilities.layers.control?.reason || ""}`, {
+        status: 403,
+        code: "restart_remote_unavailable",
+      });
+    }
+    const plan = planRestart(
+      {
+        mode: capabilities.mode,
+        ownership: capabilities.ownership,
+        launcherReachable: capabilities.ownership?.launcherReachable === true,
+      },
+      { managerAvailable: true },
+    );
+
+    // 自己拉起的子进程：只有启动器能结束它并重新拉起，这是它存在的理由。
+    if (plan.action === "self-restart") {
+      if (!config.launcherControlUrl) {
+        throw new HttpError("启动器未运行，无法重启由工作台托管的执行端", { status: 503, code: "launcher_unavailable" });
+      }
+      try {
+        const response = await fetch(`${config.launcherControlUrl}/restart-comfy`, {
+          method: "POST",
+          signal: AbortSignal.timeout(360000),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) {
+          throw new HttpError(data.error || "重启 ComfyUI 失败", { status: 502, code: "restart_failed", details: data });
+        }
+        lastOOM = null;
+        res.json({ ...data, action: "self-restart", killsUserProcess: false });
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(`无法联系启动器：${error.message}`, { status: 503, code: "launcher_unreachable" });
+      }
+      return;
+    }
+
+    if (plan.action === "manager-reboot") {
+      const result = await requestManagerReboot({ comfyUrl: comfy.baseUrl() });
+      if (result.ok) {
+        lastOOM = null;
+        res.json({
+          ok: true,
+          action: "manager-reboot",
+          killsUserProcess: false,
+          requiresUserAction: false,
+          message: plan.message,
+          detail: result.reason,
+        });
+        return;
+      }
+      // Manager 拒绝：降级成「给用户一个可点的动作」，绝不去 kill 人家自己开的进程。
+      const fallback = planRestart({ mode: "adopt" }, { managerAvailable: false, managerError: result.reason });
+      res.status(202).json({
+        ok: false,
+        action: fallback.action,
+        offerAdoption: true,
+        requiresUserAction: true,
+        killsUserProcess: false,
+        message: fallback.message,
+        reason: result.reason,
+      });
+      return;
+    }
+
+    if (plan.action === "offer-adoption") {
+      res.status(202).json({
+        ok: false,
+        action: plan.action,
+        offerAdoption: true,
+        requiresUserAction: true,
+        killsUserProcess: false,
+        message: plan.message,
+        reason: plan.reason,
+      });
+      return;
+    }
+
+    throw new HttpError(plan.message || "执行端无法重启", { status: 503, code: "restart_unavailable" });
+  });
+
+  // 「转由工作台托管并重启」——adopt 降级链的最后一个出口。
+  // 它会结束用户自己开着的执行端，所以要求请求体显式 confirm: true；
+  // 缺了就直接拒，绝不在用户没点的情况下替他把窗口关掉。
+  app.post("/api/system/takeover-comfy", async (req, res) => {
+    const { capabilities } = await currentCapabilities();
+    if (capabilities.mode === "remote") {
+      throw new HttpError(`远端模式下不能接管执行端：${capabilities.layers.control?.reason || ""}`, {
+        status: 403,
+        code: "takeover_remote_unavailable",
+      });
+    }
+    if (req.body?.confirm !== true) {
+      throw new HttpError("接管并重启会结束当前正在运行的执行端；需要显式确认（confirm: true）后才执行", {
+        status: 400,
+        code: "takeover_confirmation_required",
+      });
+    }
     if (!config.launcherControlUrl) {
-      throw new HttpError("启动器未运行，无法自动重启 ComfyUI", { status: 503, code: "launcher_unavailable" });
+      throw new HttpError("启动器未运行，无法接管执行端", { status: 503, code: "launcher_unavailable" });
     }
     try {
-      const response = await fetch(`${config.launcherControlUrl}/restart-comfy`, {
+      const response = await fetch(`${config.launcherControlUrl}/takeover-comfy`, {
         method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
         signal: AbortSignal.timeout(360000),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || data.ok === false) {
-        throw new HttpError(data.error || "重启 ComfyUI 失败", { status: 502, code: "restart_failed", details: data });
+        throw new HttpError(data.error || "接管并重启失败", { status: response.status === 409 ? 409 : 502, code: "takeover_failed", details: data });
       }
       lastOOM = null;
-      res.json(data);
+      res.json({ ...data, action: "takeover-restart", killsUserProcess: true, requiresUserAction: false });
     } catch (error) {
       if (error instanceof HttpError) throw error;
       throw new HttpError(`无法联系启动器：${error.message}`, { status: 503, code: "launcher_unreachable" });
@@ -1490,15 +1740,22 @@ export async function createGatewayApp(overrides = {}) {
     const workflows = registry
       .list()
       .filter((entry) => entry.category === "upscale" && entry.type === "image")
-      .map((entry) => ({
-        id: entry.id,
-        name: entry.name,
-        label: entry.label || entry.name,
-        description: entry.description || "",
-        available: setup.isAvailable(entry.id),
-        problems: setup.workflowStatus(entry.id).problems || [],
-        parameters: enrichParameters(entry.parameters),
-      }));
+      .map((entry) => {
+        const status = setup.workflowStatus(entry.id) || {};
+        return {
+          id: entry.id,
+          name: entry.name,
+          label: entry.label || entry.name,
+          description: entry.description || "",
+          available: setup.isAvailable(entry.id),
+          // 放大工具与模型列表用同一套四态：平台缺口不能被当成「去装点东西」。
+          kind: status.kind || null,
+          action: status.action ?? null,
+          requiresBackend: normalizeBackend(entry.requiresBackend),
+          problems: status.problems || [],
+          parameters: enrichParameters(entry.parameters),
+        };
+      });
     res.json({ workflows });
   });
 
