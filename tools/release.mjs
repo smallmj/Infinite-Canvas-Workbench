@@ -249,6 +249,41 @@ export async function release({
     const buildPatch = path.join(state.root, "tools", "build-patch.mjs");
     const buildMac = path.join(state.root, "tools", "build-mac-app.mjs");
 
+    // --dry-run：只算「会产出什么、要跑哪些命令」，一个字节都不写。
+    // 发版前先看一眼命令对不对，比构建完 300MB 再发现路径写错要省事。
+    if (dryRun) {
+        logger("dry-run：只列出会产出的产物与待执行命令，不构建、不改清单");
+        return {
+            ok: true,
+            dryRun: true,
+            version,
+            repository,
+            assetBase,
+            windowsManifest: state.windowsManifest,
+            macManifest: state.macManifest,
+            artifacts: {
+                windowsPatch: withPatch ? { path: windowsPatch, size: 0 } : null,
+                macPatch: withPatch ? { path: macPatch, size: 0 } : null,
+                macApp: withMacApp ? { path: path.join(macOut, "Infinite Canvas Workbench.app"), size: 0 } : null,
+                macDmg: withMacApp
+                    ? { path: path.join(macOut, `Infinite Canvas Workbench-${version}-arm64.dmg`), size: 0 }
+                    : null,
+            },
+            node: null,
+            commands: releaseCommands({
+                root: state.root,
+                version,
+                windowsPatch,
+                macPatch,
+                macResult: withMacApp ? { dmgPath: path.join(macOut, `Infinite Canvas Workbench-${version}-arm64.dmg`) } : null,
+                withPatch,
+                withMacApp,
+            }),
+            windowsPatchResult: null,
+            macManifestResult: null,
+        };
+    }
+
     // Windows 补丁的清单写在 update.json：只改 version / publishedAt / patch，
     // 其余字段原样（跑完立刻复核，见下面的 frozenWindowsDiff）。
     const windowsBaseline = JSON.parse(JSON.stringify(state.windowsManifest));

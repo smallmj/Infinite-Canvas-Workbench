@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import {
     checkVersionConsistency,
     frozenWindowsDiff,
     readReleaseState,
+    release,
     releaseAssetBase,
     verifyArtifactDigest,
 } from "./release.mjs";
@@ -119,6 +121,45 @@ test("a manifest digest that disagrees with the artifact bytes is rejected", () 
         assert.equal(wrongSize.length, 1);
         assert.match(wrongSize[0], /体积|size/);
         assert.match(verifyArtifactDigest({ label: "dmg", file: path.join(base, "nope"), sha256: abc, size: 3 })[0], /不存在/);
+    } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+    }
+});
+
+// --dry-run 的承诺是「一个字节都不写」。发版前用它先看一眼命令对不对，
+// 比构建完 300MB 才发现路径写错要省事 —— 但只有它真的不构建，这个承诺才成立。
+test("--dry-run plans the release without building or touching either manifest", async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "icw-release-dry-"));
+    try {
+        const git = (args) => spawnSync("git", args, { cwd: base, encoding: "utf8" });
+        git(["init", "-q"]);
+        // 造一个够发版脚本读状态的仓库：版本文件、两份清单、CHANGELOG、画布产物。
+        fs.writeFileSync(path.join(base, "VERSION"), "v0.26.0\n");
+        fs.mkdirSync(path.join(base, "infinite-canvas"), { recursive: true });
+        fs.writeFileSync(path.join(base, "infinite-canvas", "VERSION"), "v0.26.0\n");
+        fs.writeFileSync(path.join(base, "CHANGELOG.md"), "# CHANGELOG\n\n## v0.26.0 - 2026-11-30\n\n+ [新增] x\n");
+        const win = { version: "v0.26.0", repository: "https://github.com/smallmj/Infinite-Canvas-Workbench", patch: {} };
+        const mac = { version: "v0.26.0", patch: {}, dmg: {} };
+        fs.writeFileSync(path.join(base, "update.json"), JSON.stringify(win, null, 2) + "\n");
+        fs.writeFileSync(path.join(base, "update-mac.json"), JSON.stringify(mac, null, 2) + "\n");
+        fs.mkdirSync(path.join(base, "infinite-canvas", "web", "dist"), { recursive: true });
+        fs.writeFileSync(path.join(base, "infinite-canvas", "web", "dist", "index.html"), "<html></html>\n");
+        const before = {
+            win: fs.readFileSync(path.join(base, "update.json"), "utf8"),
+            mac: fs.readFileSync(path.join(base, "update-mac.json"), "utf8"),
+        };
+
+        const plan = await release({ root: base, dryRun: true, logger: () => {} });
+        assert.equal(plan.dryRun, true);
+        assert.equal(plan.version, "v0.26.0");
+        // 命令里必须同时出现两个补丁与 dmg，且资产名与清单里的一致。
+        assert.match(plan.commands, /v0\.26\.0\.zip#v0\.26\.0\.zip/);
+        assert.match(plan.commands, /patch-mac-v0\.26\.0\.zip/);
+        assert.match(plan.commands, /arm64\.dmg/);
+        // 关键：两份清单一个字节都没动，也没产出任何补丁。
+        assert.equal(fs.readFileSync(path.join(base, "update.json"), "utf8"), before.win);
+        assert.equal(fs.readFileSync(path.join(base, "update-mac.json"), "utf8"), before.mac);
+        assert.equal(fs.existsSync(path.join(base, "patches")), false);
     } finally {
         fs.rmSync(base, { recursive: true, force: true });
     }
