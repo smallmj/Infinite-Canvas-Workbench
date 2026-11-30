@@ -23,6 +23,38 @@ const CUDA_ONLY_CLASSES = [
   "TESpeedMoss",
 ];
 
+// #6 补的第二类证据：**节点实现本身**在加载时无条件要求 CUDA。
+//
+// `FastH3OptimizedLoader` 不能靠「工作流里有这个 class_type」证明：
+// 它的工作流文件 h3-fast-draft.json 被 .gitignore 排除（本地实验，不进发布），
+// CI 上根本读不到，于是「文件里没有 CUDA 节点」会被读成「不需要 CUDA」。
+// 而它的实现写在随包产物里、对谁都可见：
+//   resources/nodes/unpacked/comfystreamerh3/nodes.py
+//     def check_cuda_backend(...): if not torch.cuda.is_available(): raise RuntimeError("CUDA GPU required")
+//     ... ComfyStreamerH3OptimizedLoader.load(): check_cuda_backend(require_sol=...)
+// 所以这里的证据是「随包实现里找到了这段硬门槛」，而不是「白名单里写了这个名字」：
+// 下面 `SHIPPED_CUDA_GATES` 用例会去 nodes.py 里逐字核对这两处。
+const CUDA_ONLY_IMPLEMENTATIONS = [
+  {
+    className: "FastH3OptimizedLoader",
+    bundle: "comfystreamerh3",
+    source: "nodes.py",
+    requires: ['if not torch.cuda.is_available():', 'raise RuntimeError("CUDA GPU required")'],
+    call: "check_cuda_backend(require_sol=",
+  },
+];
+
+function implementationEvidence(className, blobs) {
+  const rule = CUDA_ONLY_IMPLEMENTATIONS.find((item) => item.className === className);
+  if (!rule) return null;
+  const blob = blobs.find((item) => item.path.includes(rule.bundle) && item.path.endsWith(rule.source));
+  if (!blob) return null;
+  const text = blob.text;
+  if (!text.includes(rule.call)) return null;
+  if (!rule.requires.every((needle) => text.includes(needle))) return null;
+  return rule;
+}
+
 async function readJson(file) {
   return JSON.parse(await fsp.readFile(path.join(dir, file), "utf8"));
 }
@@ -49,6 +81,24 @@ async function classesOf(entry) {
   return classes;
 }
 
+// 这条工作流声明的节点包里「提供哪些节点类」—— 第二类证据的入口。
+//
+// 只读 resources/index.json 的 `provides`，不猜：一个工作流依赖哪个节点包，
+// 由功能包的 `workflowDependencies` 说了算。
+async function providedClassesOf(entry) {
+  const index = await readJson(path.join("..", "resources", "index.json"));
+  const byId = new Map((index.resources || []).map((resource) => [resource.id, resource]));
+  const classes = new Set();
+  for (const pack of index.packs || []) {
+    for (const id of pack?.workflowDependencies?.[entry.id] || []) {
+      const resource = byId.get(id);
+      if (resource?.type !== "node") continue;
+      for (const name of resource.provides || []) classes.add(name);
+    }
+  }
+  return classes;
+}
+
 test("every declaration uses the registry vocabulary and only the obvious CUDA-only workflows are marked", async () => {
   const registry = await readJson("registry.json");
   const entries = registry.workflows;
@@ -64,20 +114,36 @@ test("every declaration uses the registry vocabulary and only the obvious CUDA-o
 
 test("every workflow marked cuda really contains a CUDA-only node in its own definition", async () => {
   const registry = await readJson("registry.json");
+  const blobs = await shippedBlobs();
   for (const entry of registry.workflows.filter((item) => item.requiresBackend === "cuda")) {
     const classes = await classesOf(entry);
     const evidence = CUDA_ONLY_CLASSES.filter((name) => classes.has(name));
-    assert.ok(evidence.length, `${entry.id} 声明了 cuda，但工作流里找不到 CUDA-only 节点`);
+    if (evidence.length) continue;
+    // 第二类证据：它声明的节点包里，类的实现**无条件要求 CUDA**。
+    // `video-h3-fast` 走的是这条：它的工作流文件被 .gitignore 排除（本地实验，不进发布），
+    // 工作流里根本看不到节点；证据只能来自随包实现本身。
+    const provided = CUDA_ONLY_IMPLEMENTATIONS.map((rule) => rule.className).filter((name) => classes.has(name));
+    const fromDef = (await providedClassesOf(entry)) || new Set();
+    const viaBundle = CUDA_ONLY_IMPLEMENTATIONS.filter((rule) => (fromDef.has(rule.className) || provided.includes(rule.className)) && implementationEvidence(rule.className, blobs));
+    assert.ok(viaBundle.length, `${entry.id} 声明了 cuda，但既找不到 CUDA-only 节点，也找不到一个实现里硬要求 CUDA 的节点包`);
   }
 });
 
 test("workflows carrying a CUDA-only node are not left undeclared", async () => {
   const registry = await readJson("registry.json");
+  const blobs = await shippedBlobs();
   const missed = [];
   for (const entry of registry.workflows) {
     if (entry.requiresBackend === "cuda") continue;
     const classes = await classesOf(entry);
     const evidence = CUDA_ONLY_CLASSES.filter((name) => classes.has(name));
+    // 同上：工作流文件不在仓库里时，只能靠它声明的节点包的实现取证。
+    const provided = await providedClassesOf(entry);
+    for (const rule of CUDA_ONLY_IMPLEMENTATIONS) {
+      if (!provided.has(rule.className)) continue;
+      if (!implementationEvidence(rule.className, blobs)) continue;
+      evidence.push(`${rule.className}（实现硬要求 CUDA）`);
+    }
     if (evidence.length) missed.push(`${entry.id}: ${evidence.join(",")}`);
   }
   assert.deepEqual(missed, [], "这些工作流含 CUDA-only 节点却没标 cuda（漏报会让它在 mac 上显示可用）");
@@ -104,6 +170,9 @@ async function readIfFile(entryPath) {
 
 // 随包产物的两种存在形式：解压后的源码/二进制，与未解压的随包压缩包
 // （resources/nodes/*.zip 实际是 GNU tar，同样按原始字节找）。
+//
+// 每一条都带 `path`（相对仓库根）：第二类证据要按「哪个包的哪份源码」精确取，
+// 不能拿全仓库的字节流碰巧命中当证据。
 async function shippedBlobs() {
   const blobs = [];
   const walk = async (current) => {
@@ -116,7 +185,14 @@ async function shippedBlobs() {
       const ext = path.extname(dirent.name).toLowerCase();
       // 只看实现产物与随包压缩包；图片/权重里的偶然字节不算证据。
       if (ext !== ".py" && ext !== ".pyd" && !ARCHIVE_EXTENSIONS.has(ext)) continue;
-      blobs.push(await readIfFile(target));
+      const bytes = await readIfFile(target);
+      if (!bytes) continue;
+      blobs.push({
+        path: path.relative(path.resolve(import.meta.dirname, ".."), target).split(path.sep).join("/"),
+        bytes,
+        // 纯文本源码才取 text：二进制（pyd / 压缩包）用 bytes.includes 判定。
+        text: ext === ".py" ? bytes.toString("utf8") : "",
+      });
     }
   };
   await walk(resourcesDir);
@@ -126,7 +202,7 @@ async function shippedBlobs() {
 function supportsClass(blobs, provides, className) {
   if (provides.has(className)) return true;
   const needle = Buffer.from(className, "utf8");
-  return blobs.some((blob) => blob && blob.includes(needle));
+  return blobs.some((blob) => blob && blob.bytes.includes(needle));
 }
 
 test("every class named as CUDA-only evidence is actually shipped in resources", async () => {
@@ -141,6 +217,21 @@ test("every class named as CUDA-only evidence is actually shipped in resources",
     `这些类被当成 CUDA-only 证据，但仓库里找不到任何实现产物（resources/nodes 的 pyd/py/压缩包、或 index.json 的 provides）：${unshipped.join(", ")}。` +
       "证据必须来自随包产物，否则就是「白名单里写了它」自己证明自己。",
   );
+});
+
+// 第二类证据同样不许自证：`CUDA_ONLY_IMPLEMENTATIONS` 里写的每一处，都要在随包源码里
+// **逐字**找到。这样「白名单里写了它」永远不能单独把一条工作流定成 CUDA-only ——
+// 必须有实现文本为证。删掉 nodes.py 里那行 raise，这条用例就红。
+test("every implementation-based CUDA evidence is verbatim in the shipped source", async () => {
+  const blobs = await shippedBlobs();
+  for (const rule of CUDA_ONLY_IMPLEMENTATIONS) {
+    const evidence = implementationEvidence(rule.className, blobs);
+    assert.ok(
+      evidence,
+      `${rule.className} 被当成「实现硬要求 CUDA」的证据，但 ${rule.bundle}/${rule.source} 里找不到：` +
+        `${[...rule.requires, rule.call].join(" / ")}。实现变了就要重新取证，不能靠白名单。`,
+    );
+  }
 });
 
 // #16 的回归点：它曾在 MPS 上被判成 platform-gap，直接劝退 mac 用户——而它缺的
