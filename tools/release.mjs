@@ -364,6 +364,14 @@ export async function release({
         await fsp.writeFile(macPath, `${JSON.stringify(current, null, 2)}\n`, "utf8");
     }
 
+    // 到这一步为止，清单里的 sha256 描述的是**磁盘上这一份**产物。发版脚本之后
+    // 不许再有任何构建：四个产物里三个的哈希不可复现（补丁的 zip 扩展字段带
+    // ctime、dmg 的压缩本身不确定），重跑一次就换一套哈希，而刚传上去的资产还是
+    // 上一套 —— 客户端下到的是一个和清单对不上的包，报的是「SHA256 校验失败」。
+    //
+    // 所以重跑发版之后，必须把清单和产物一起重新提交、重新上传，不能只传产物。
+    logger("产物与清单已对齐；此后再构建会换掉哈希 —— 重跑请连同清单一起重新提交与上传");
+
     // 复核：Windows 冻结字段没动、清单里的哈希与真实字节一致。
     const after = readJson(path.join(state.root, "update.json"));
     const frozen = frozenWindowsDiff({ baseline: windowsBaseline, current: after });
