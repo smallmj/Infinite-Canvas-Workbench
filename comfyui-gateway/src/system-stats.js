@@ -112,15 +112,19 @@ async function macHardware() {
 
 const MAC_PAGE_EXEC = "/usr/bin/vm_stat";
 
-/**
- * 解析 `vm_stat` 的读数为「已用/总量」。
- *
- * 不能用 os.freemem() 反推：macOS 把 inactive / speculative 这些**可回收**页
- * 也算在 free 之外，相减会得到「24GB 机器已用 23.9GB」这种假读数。
- * 这里跟 Activity Monitor 同一口径：已用 = active + wired + compressed。
- *
- * 解析不出来就返回 null —— 面板宁可显示「读取中」，也不要一个编出来的数字。
- */
+// 解析 `vm_stat` 的读数为「已用/总量」。
+//
+// 与 `launcher/platform/common.mjs` 的 `parseVmStatMemory` 是同一口径（Activity
+// Monitor 的「已用 = active + wired + compressed」）。之所以还留这一份：启动器是
+// **零第三方依赖、独立发布**的（见 tools/build-patch.mjs 的 INCLUDE），它不能反向
+// import 网关源码；而网关这边同步调用，不能改成 async 去 dynamic-import。
+// 两份实现各自的用例断言同一组输入输出，改口径时两边都会红 —— 这是现阶段的约束，
+// 不是可以随手合并的重复。
+//
+// 不能用 os.freemem() 反推：macOS 把 inactive / speculative 这些**可回收**页
+// 也算在 free 之外，相减会得到「24GB 机器已用 23.9GB」这种假读数。
+//
+// 解析不出来就返回 null —— 面板宁可显示「读取中」，也不要一个编出来的数字。
 export function parseMacMemory(stdout, totalBytes) {
   const total = Number(totalBytes);
   if (!stdout || !Number.isFinite(total) || total <= 0) return null;

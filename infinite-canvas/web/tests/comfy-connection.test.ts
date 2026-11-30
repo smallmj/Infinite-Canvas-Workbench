@@ -1,12 +1,10 @@
 import { expect, test } from "bun:test";
 
 import {
-    capabilityLayerLabels,
     connectionModeLabels,
     describeCapability,
     describeConnectionChanged,
     isModeDisabledReason,
-    modesAllowed,
     summarizeCapabilities,
 } from "../src/lib/comfy-connection";
 
@@ -24,6 +22,21 @@ const spawnCapabilities = {
         connection: { available: true, reason: "…" },
         resource: { available: true, reason: "…" },
         control: { available: true, reason: "…" },
+    },
+};
+
+// 远端：只有连接层可用。禁用理由也必须为空——用户想连远端时不该被拦住。
+const remoteCapabilities = {
+    mode: "remote" as const,
+    requestedMode: "remote" as const,
+    degraded: false,
+    notes: [] as string[],
+    ownership: { ownedProcess: false, launcherReachable: false, pid: null, source: "launcher" },
+    localRoot: "",
+    layers: {
+        connection: { available: true, reason: "…" },
+        resource: { available: false, reason: "远端模式不拥有执行端的文件系统" },
+        control: { available: false, reason: "远端模式不拥有执行端进程" },
     },
 };
 
@@ -83,13 +96,12 @@ test("mode labels cover the three modes and stay stable", () => {
 });
 
 test("all three modes remain selectable so a user is never trapped", () => {
-    expect(modesAllowed()).toEqual(["remote", "adopt", "spawn"]);
-});
-
-test("a mode is never disabled for the wrong reason", () => {
-    // 选了 remote 之后不该把 remote 自己禁掉，否则回不去。
-    for (const mode of modesAllowed()) {
+    // 三种模式在任何能力矩阵下都可选：远端能连、本机能接管、托管能起，
+    // 禁用任何一种都会让用户在没有那条路的时候被困住。
+    // 断言直接对 connectionModeLabels()（设置页渲染的那份），不再经过一层转发函数。
+    for (const mode of connectionModeLabels()) {
         expect(isModeDisabledReason(mode, spawnCapabilities)).toBe("");
+        expect(isModeDisabledReason(mode, remoteCapabilities)).toBe("");
     }
 });
 

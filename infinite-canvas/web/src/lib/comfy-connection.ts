@@ -37,10 +37,6 @@ export function connectionModeLabels(): ConnectionMode[] {
 
 // 三种模式始终可选：产品要能在远端与本机之间来回切，
 // 任何模式下把某个模式本身禁掉都会让用户回不去。
-export function modesAllowed(): ConnectionMode[] {
-    return connectionModeLabels();
-}
-
 export function isModeDisabledReason(_mode: ConnectionMode, _capabilities?: Capabilities | null): string {
     return "";
 }

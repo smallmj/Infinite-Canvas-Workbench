@@ -757,17 +757,6 @@ export async function createGatewayApp(overrides = {}) {
     return { connection, capabilities: resolveCapabilities({ connection, ownership, localRoot }) };
   }
 
-  // 远端模式下资源层/控制层的整块拒绝：409 + 可读原因，绝不静默成功。
-  const requireLayer = (capabilities, layer) => {
-    const denial = layerDenial(capabilities, layer);
-    if (!denial) return;
-    throw new HttpError(denial.message, { status: denial.status, code: denial.code, details: denial.details });
-  };
-  const denyInRemote = (capabilities, layer, code) => {
-    const denial = layerDenial(capabilities, layer);
-    if (!denial) return;
-    throw new HttpError(denial.message, { status: denial.status, code: code || denial.code, details: denial.details });
-  };
   // 启动器只靠端口接管 ComfyUI 时可能拿不到安装目录；自由卡片仍应能工作。
   async function resolveFreeWorkflowsDir() {
     const collect = (folderPaths) =>
