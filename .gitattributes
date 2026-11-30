@@ -12,3 +12,15 @@
 # server.js 在仓库里一直是 CRLF（Windows 时期提交的）。保留它的现状，
 # 避免一次无关的换行符改写把整份文件变成 4000+ 行的 diff。
 comfyui-gateway/src/server.js -text
+
+# 二进制不能被 `* text=auto` 管到：随包节点里有 Windows 的 .pyd（PE 动态库）、
+# TTF 字体、.pt 权重与 .dat 模型。Git 一旦按文本处理就会在检入/检出时做换行转换，
+# 把二进制改坏，而且这类损坏在 mac 上不报错、只在 Windows 上崩（#11 审查时发现）。
+*.pyd binary
+*.pt binary
+*.dat binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.onnx binary
+*.safetensors binary
