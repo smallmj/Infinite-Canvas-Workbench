@@ -9,8 +9,8 @@
   },
   "patch": {
     "url": "https://github.com/smallmj/Infinite-Canvas-Workbench/releases/download/v0.26.0/v0.26.0.zip",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "size": 0
+    "sha256": "cda1f28b32fff183c95f25db708cd5ab78af5f4bb841da196da198f6e6a46658",
+    "size": 103791918
   },
   "bridge": {
     "url": "https://modelscope.cn/datasets/shensanshu/ComfyUI-Local-Infinite-Canvas/resolve/master/patches/update-bridge.zip",

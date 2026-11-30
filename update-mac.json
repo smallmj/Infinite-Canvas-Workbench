@@ -5,12 +5,12 @@
   "repository": "https://github.com/smallmj/Infinite-Canvas-Workbench",
   "patch": {
     "url": "https://github.com/smallmj/Infinite-Canvas-Workbench/releases/download/v0.26.0/patch-mac-v0.26.0.zip",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "size": 0
+    "sha256": "fc5507bea66b762b4f2beb598f0768dce535986297e19208731eecd38d368b29",
+    "size": 103791918
   },
   "dmg": {
     "url": "https://github.com/smallmj/Infinite-Canvas-Workbench/releases/download/v0.26.0/Infinite%20Canvas%20Workbench-v0.26.0-arm64.dmg",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-    "size": 0
+    "sha256": "855d1d22c655472e4109cc3824c89784e4785c19559325bd2e25e441b2272c9e",
+    "size": 171882080
   }
 }
