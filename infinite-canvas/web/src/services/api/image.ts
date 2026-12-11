@@ -260,6 +260,18 @@ function imageSizeLimits(model?: { workflowId?: string }) {
     return model?.workflowId === "image-h3image" ? { maxPixels: 16777216, maxEdge: 8192 } : undefined;
 }
 
+/**
+ * 只有把请求尺寸写进宽高 / 潜空间的变体才吃 size。Qwen 的非文生图变体由参考图或原图决定输出
+ * （registry 的 outputSize 不带 fromSize），此时 size 只是切换模型后继承下来的残留值；
+ * 拿它做画布上限校验，会让「多图编辑」不管选哪张参考图都被旧尺寸挡下。
+ */
+function requestSizeApplies(model: { workflowId?: string } | undefined, imageMode: string) {
+    const workflowId = model?.workflowId || "";
+    if (workflowId !== "image-qwen21" && workflowId !== "image-qwen21-old") return true;
+    const mode = String(imageMode || "").trim();
+    return !mode || mode === "t2i";
+}
+
 function validateImageSize(width: number, height: number, limits?: { maxPixels?: number; maxEdge?: number }) {
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) throw new Error(apiText("positiveImageDimensions"));
     if (width % IMAGE_SIZE_STEP !== 0 || height % IMAGE_SIZE_STEP !== 0) throw new Error(apiText("imageDimensionStep"));
@@ -937,13 +949,15 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         }
     }
 
-    const requestSize = resolveRequestSize(tierBudgetSize(config, channelModelOf(config, requestConfig.model)?.model) || config.size, imageSizeLimits(channelModelOf(config, requestConfig.model)?.model));
+    const modelMeta = channelModelOf(config, requestConfig.model)?.model;
+    const imageMode = String(config.imageMode || requestConfig.imageMode || "").trim();
+    // 不吃 size 的变体不校验、也不下发：请求尺寸只对写了宽高 / 潜空间的链路有意义。
+    const requestSize = requestSizeApplies(modelMeta, imageMode) ? resolveRequestSize(tierBudgetSize(config, modelMeta) || config.size, imageSizeLimits(modelMeta)) : "";
     const background = normalizeBackground(config.background);
     const formData = new FormData();
     formData.set("model", requestConfig.model);
     formData.set("prompt", withSystemPrompt(requestConfig, requestPrompt));
     formData.set("n", String(n));
-    const imageMode = String(config.imageMode || requestConfig.imageMode || "").trim();
     if (imageMode) formData.set("mode", imageMode);
     // gpt-image models reject response_format; they always return b64.
     if (!/gpt-image/.test(requestConfig.model)) {
